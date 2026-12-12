@@ -1,0 +1,34 @@
+#!/bin/sh
+# NetworkManager dispatcher: power tuning for MultiPath bench links.
+#
+# Why: on this bench, EEE on the wired link and Wi-Fi power save caused
+# intermittent frame loss while the link was idle (ping ~50% loss on eth0,
+# SSH/VSCode sessions resetting over Wi-Fi). Both are re-enabled on every
+# boot / link-up unless forced off here.
+#
+# Install: scripts/net_setup.sh tune
+# Manual:  sudo cp scripts/99-multipath-power /etc/NetworkManager/dispatcher.d/
+
+IFACE="$1"
+ACTION="$2"
+
+[ -n "$IFACE" ] || exit 0
+
+case "$ACTION" in
+    up|reapply|dhcp4-change)
+        # Wired: disable Energy Efficient Ethernet (silent loss on idle links).
+        if [ -x /usr/sbin/ethtool ]; then
+            /usr/sbin/ethtool --set-eee "$IFACE" eee off >/dev/null 2>&1 || true
+        fi
+        # Wireless: disable power save (idle sessions get starved, SSH resets).
+        case "$IFACE" in
+            wl*)
+                if [ -x /usr/sbin/iw ]; then
+                    /usr/sbin/iw dev "$IFACE" set power_save off >/dev/null 2>&1 || true
+                fi
+                ;;
+        esac
+        ;;
+esac
+
+exit 0
