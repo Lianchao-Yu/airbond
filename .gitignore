@@ -1,0 +1,29 @@
+# Build output
+build/
+build-*/
+cmake-build-*/
+compile_commands.json
+
+# Python venv / caches
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Benchmark & experiment artifacts
+benchmarks/results/
+*.csv
+!benchmarks/**/*.expected.csv
+*.log
+*.pcap
+*.pcapng
+
+# Buildroot output (P6)
+br2-external/output/
+dl/
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
