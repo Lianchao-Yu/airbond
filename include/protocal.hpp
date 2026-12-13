@@ -45,10 +45,37 @@ namespace multipath
     struct PacketView
     {
         CommonHeader common_header;
-        const uint8_t* payload = nullptr; //Point to the segment after the common header. [common_header]-[FEC header][data]
+        const uint8_t *payload = nullptr; // Point to the segment after the common header. [common_header]-[FEC header][data]
         bool has_fec_header() const noexcept
         {
             return common_header.type == PacketType::FEC;
         }
     };
+
+    // Encode and decode functions for common header and FEC header
+
+    bool encode_common_header(
+        const CommonHeader &header,
+        uint8_t *buffer,
+        std::size_t buffer_size) noexcept;
+
+    bool decode_common_header(
+        const uint8_t *buffer,
+        std::size_t buffer_size,
+        CommonHeader &header) noexcept;
+
+    bool encode_fec_header(
+        const FecHeader &header,
+        uint8_t *buffer,
+        std::size_t buffer_size) noexcept;
+
+    bool decode_fec_header(
+        const uint8_t *buffer,
+        std::size_t buffer_size,
+        FecHeader &header) noexcept;
+
+    bool write_uint32(uint8_t *buffer, uint32_t value) noexcept;       // write 4 bytes to buffer in big-endian order
+    bool read_uint32(const uint8_t *buffer, uint32_t &value) noexcept; // read 4 bytes from buffer in big-endian order
+    bool write_uint16(uint8_t *buffer, uint16_t value) noexcept;       // write 2 bytes to buffer in big-endian order
+    bool read_uint16(const uint8_t *buffer, uint16_t &value) noexcept; // read 2 bytes from buffer in big-endian order
 }
