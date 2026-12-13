@@ -84,7 +84,61 @@ namespace multipath
         if(!buffer || buffer_size < FEC_HEADER_SIZE) return false;
         if(!read_uint32(buffer, header.base_seq)) return false;
         header.packet_count = buffer[4];
-        if(!read_uint16(buffer + 5, header.length_xor)) return false;
+        if (!read_uint16(buffer + 5, header.length_xor))
+            return false;
+        return true;
+    }
+
+    bool validate_packet_type(PacketType type) noexcept
+    {
+        switch (type)
+        {
+        case PacketType::CTRL:
+        case PacketType::VIDEO:
+        case PacketType::FEC:
+        case PacketType::PROBE:
+        case PacketType::PROBE_ACK:
+            return true;
+
+        default:
+            return false;
+        }
+    }
+
+    bool validate_common_header(
+        const CommonHeader &header) noexcept
+    {
+        if(!validate_packet_type(header.type)) return false;
+        if(header.version != PROTOCOL_VERSION) return false;
+        if(header.link_id >= MAX_LINKS) return false;
+
+        switch (header.type)
+        {
+        case PacketType::CTRL:
+            if(header.payload_length == 0 || header.payload_length > MAX_CTRL_PAYLOAD) return false;
+            break;
+        case PacketType::VIDEO:
+            if(header.payload_length == 0 || header.payload_length > MAX_VIDEO_PAYLOAD) return false;
+            break;
+        case PacketType::FEC:
+            if(header.payload_length <= FEC_HEADER_SIZE || header.payload_length > MAX_UDP_PAYLOAD - COMMON_HEADER_SIZE) return false;
+            break;
+        case PacketType::PROBE:
+            if(header.payload_length != 0) return false;
+            break;
+        case PacketType::PROBE_ACK:
+            if(header.payload_length != 0) return false;
+            break;
+        default:
+            return false;
+        }
+        return true;
+    }
+
+    bool validate_fec_header(
+        const FecHeader &header) noexcept
+    {
+        if(header.packet_count > MAX_FEC_GROUP_SIZE || header.packet_count == 0) return false;
         return true;
     }
 

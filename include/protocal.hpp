@@ -8,7 +8,7 @@ namespace multipath
 {
 
     constexpr uint8_t PROTOCOL_VERSION = 1;
-    constexpr std::size_t MAX_LINKS = 8;
+    constexpr std::size_t MAX_LINKS = 8;  //0-7
     constexpr std::size_t MAX_UDP_PAYLOAD = 1200;
     constexpr std::size_t COMMON_HEADER_SIZE = 13;
     constexpr std::size_t FEC_HEADER_SIZE = 7;
@@ -73,6 +73,14 @@ namespace multipath
         const uint8_t *buffer,
         std::size_t buffer_size,
         FecHeader &header) noexcept;
+
+    bool validate_packet_type(PacketType type) noexcept;
+
+    bool validate_common_header(
+        const CommonHeader &header) noexcept;
+
+    bool validate_fec_header(
+        const FecHeader &header) noexcept;
 
     bool write_uint32(uint8_t *buffer, uint32_t value) noexcept;       // write 4 bytes to buffer in big-endian order
     bool read_uint32(const uint8_t *buffer, uint32_t &value) noexcept; // read 4 bytes from buffer in big-endian order

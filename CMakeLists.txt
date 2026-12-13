@@ -48,7 +48,11 @@ else()
 endif()
 
 target_include_directories(multipath_core ${MULTIPATH_CORE_SCOPE}
-    "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    # Also expose the project root so sources may use either
+    #   #include "protocal.hpp"          (preferred)
+    #   #include "include/protocal.hpp"  (explicit)
+    "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(multipath_core ${MULTIPATH_CORE_SCOPE}
     multipath_warnings Threads::Threads)
 
