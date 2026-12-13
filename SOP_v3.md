@@ -3,6 +3,11 @@
 > Latency-Aware Multipath UDP Gateway for Embedded Linux
 
 > v3 修订：默认直连 Ethernet + Wi-Fi 台架；固定 FEC 子头和探针 Link ID；明确接收缓冲上限；调整 Buildroot 工时。参数是初始设计值，未经过真机验证。
+>
+> **v4 协议定稿（2026-12-13）：** 公共头改为 **13 B**（Version / Type / Link ID / Payload Length / Session / Type Sequence），
+> FEC Header 改为 **7 B**（Base Sequence / Packet Count / Len XOR）。**不设 Magic、Flags、Timestamp**；
+> **删除 FEC Group ID 与 Block ID**。v3 中与此冲突的协议定义全部废弃。
+> 协议以 `docs/Protocal.svg` 与本文件 3.1 节为准；本文其余章节仅作参考，实际实现按当前设计推进。
 
 ## 1. 项目定义
 
@@ -78,38 +83,54 @@ Raspberry Pi 5                           PC / Linux Receiver
 
 ### 3.1 `protocol` — 私有传输协议
 
-固定 24 字节 Header，所有多字节整数采用网络字节序。不得直接发送 C++ struct 的原生内存布局。
+固定 **13 字节公共头（Common Header）**，所有多字节整数采用网络字节序。不得直接发送 C++ struct 的原生内存布局。
 
 | 字段 | 大小 | 说明 |
 |---|---:|---|
-| Magic | 2 B | 协议标识 |
-| Version | 1 B | 协议版本 |
-| Type / Flags | 1 B | CTRL、VIDEO、FEC、PROBE、PROBE_ACK |
+| Version | 1 B | 协议版本，当前为 `1` |
+| Type | 1 B | CTRL、VIDEO、FEC、PROBE、PROBE_ACK |
+| Link ID | 1 B | 实际逻辑发送路径，`0–7`；`0` 是有效编号 |
+| Payload Length | 2 B | 公共头之后的全部字节数（FEC 包包含 7 B FEC Header） |
 | Session ID | 4 B | 区分进程重启前后的会话 |
-| Sequence | 4 B | 各数据流独立递增，探针按链路编号 |
-| FEC Group ID | 4 B | 视频纠错组编号 |
-| Block ID | 1 B | 组内数据块位置 |
-| Block Count | 1 B | VIDEO 数据包填 0（组尚未封闭）；FEC 包填实际组大小 k（1–4） |
-| Payload Length | 2 B | 公共头之后的全部字节数；FEC 包包含 6 B 子头和 XOR 数据 |
-| Timestamp | 4 B | 发送端单调时钟毫秒值低 32 位 |
-| **Total** | **24 B** | 不包含 Payload |
+| Type Sequence | 4 B | 同类型报文在会话内的独立递增序号 |
+| **Total** | **13 B** | 不包含 Payload |
 
-- 控制流、视频流和探针分别维护序列号，正确处理序号回绕。
+- `PayloadLength = UDPDataLength − 13`；接收端先确认 `received_size >= 13`，再校验
+  `payload_length == received_size − 13`。
+- 不设 Magic / Flags / Timestamp：合法性由 Version、Type、Link ID、Payload Length 和类型专用字段共同校验。
+  识别误发报文的能力有所降低，这是已接受的取舍；未来通过 Version 扩展。
+- 序列空间各自独立：CTRL、VIDEO、FEC、PROBE（按链路）、PROBE_ACK。
+  CTRL 的冗余副本使用相同序号；PROBE_ACK 复制对应 PROBE 的序号。
+- 探针 RTT 由发送端本地映射 `(Link ID, Type Sequence) → 发送时刻` 计算；进程重启后映射失效，随新 Session 重建。
+- 设置保守的 UDP 数据报大小上限（初始 1200 B，含公共头与 FEC Header），调整 FFmpeg RTP 分包以避免 IP 分片。
 - 采用显式编解码与边界检查，支持不同 CPU 架构。
-- 设置保守的 UDP 数据报大小上限（初始 1200 B，含私有头与 FEC 元数据），调整 FFmpeg RTP 分包以避免 IP 分片。
-- Timestamp 主要用于本机计时、探针 RTT 和诊断；不同设备的单调时钟不能直接相减。
 
-**类型专用负载格式（从 P1 起固定）：**
+**类型专用负载格式：**
 
-| Type | 24 B 公共头之后的布局 |
+| Type | 13 B 公共头之后的布局 |
 |---|---|
-| CTRL / VIDEO | 原始应用 UDP / RTP 数据 |
-| FEC | `Base Sequence`（4 B）+ `XOR Length Recovery`（2 B）+ XOR 冗余数据 |
-| PROBE / PROBE_ACK | `Link ID`（1 B）；ACK 回显探针的 Sequence、Timestamp 和 Link ID |
+| CTRL | 原始应用 UDP 数据 |
+| VIDEO | 原始 RTP 数据 |
+| FEC | `FEC Header`（7 B）+ XOR 冗余数据 |
+| PROBE | 空；链路身份由公共头 Link ID 表示 |
+| PROBE_ACK | 空；Type Sequence 复制对应 PROBE 的序号 |
 
-FEC 子头的两个整数采用网络字节序。Base Sequence 为组内首个 VIDEO 序列号；Length Recovery 是该组 k 个原始 RTP 数据长度的 16 位异或值（不包含私有头）。默认 UDP Payload 上限 1200 B（含 24 B 公共头和类型专用负载），所以启用 FEC 时单个原始 RTP 包上限为 **1170 B = 1200 - 24 - 6**。无 FEC 模式也建议保持相同 RTP 包上限以便公平比较。接收端验证实际 UDP 长度、字段范围以及 FEC 子头长度；不得直接将未对齐数据转换为结构体指针。
+**FEC Header（7 B，网络字节序）：**
 
-每个方向独立维护发送序列空间；控制、VIDEO 和各 Link ID 的探针分别计数。FEC 不占用 VIDEO 序列号；以 Session ID + FEC Group ID 标识纠错组。
+| 字段 | 大小 | 说明 |
+|---|---:|---|
+| Base Sequence | 4 B | 组内首个 VIDEO 报文的 Type Sequence |
+| Packet Count | 1 B | 保护的原生视频包数 k，合法范围 `1–4` |
+| Len XOR | 2 B | 组内 k 个原始 RTP 数据长度的 16 位异或值 |
+
+- FEC 包的 `PayloadLength = 7 + XOR数据长度`。
+- 组内视频序号为 `base + i (mod 2^32)`，`i ∈ [0, k)`；接收端通过 Base Sequence 查找视频数据，
+  不使用 FEC 自身的 Type Sequence。
+- 单个 XOR 冗余包最多恢复一个丢失数据块。
+- UDP Payload 上限 1200 B：启用 FEC 时单个原始 RTP 包上限为 **1180 B = 1200 − 13 − 7**；
+  无 FEC 时上限 1187 B，但为公平对比建议统一按 1180 B 分包。
+- 接收端验证长度、Version、Type、Link ID（0–7）、Packet Count（1–4）以及类型专用字段；
+  不得直接将未对齐数据转换为结构体指针。
 
 ### 3.2 `link_manager` — 多链路引擎
 
@@ -119,7 +140,7 @@ FEC 子头的两个整数采用网络字节序。Base Sequence 为组内首个 V
 - 发送周期性探针，对端按原路径返回 ACK；统计 RTT、探针丢包率和抖动。
 - 使用 EWMA 平滑链路质量；可用速率先使用配置值，后续结合实际反馈估计。
 - 管理 `ACTIVE / DEGRADED / DOWN` 状态及恢复迟滞；手动禁用链路与自动状态分开。
-- 每条逻辑链路配置稳定的 1 B Link ID（例如 Ethernet=1、Wi-Fi=2、USB=3）；地址变化不改变 Link ID。
+- 每条逻辑链路配置稳定的 1 B Link ID：`eth0 = 0`、`wlan0 = 1`、`usb0 = 2`，`3–7` 保留；`0` 是有效编号。所有报文（含 CTRL / VIDEO）都填写实际发送链路的 Link ID；地址变化或重连不改变 Link ID。
 - 对端按 `(Session ID, Link ID)` 保存已探测的 UDP 地址、最近探针序号和更新时间，不以 `(src_ip, src_port)` 作为链路身份。Receiver 从收到 PROBE 的本地路径回送 PROBE_ACK，目标为该探针的实际源 IP/端口。
 - 只用合法且更新的 PROBE（按模 2^32 序号比较）刷新地址；重复或过旧探针不覆盖较新的映射。发起端验证 ACK 的 Link ID 和待确认探针序号，再更新 RTT 与链路状态。接口重连后继续使用原 Link ID，进程重启使用新 Session ID；过期映射按超时清理。
 - 上述机制仅解决可信实验网中的路径识别与 NAT 漂移，不是身份认证；不允许未经验证的业务包直接改写路径地址。
@@ -127,7 +148,7 @@ FEC 子头的两个整数采用网络字节序。Base Sequence 为组内首个 V
 
 ### 3.3 `ctrl_engine` — 控制流冗余与去重
 
-- 相同报文使用相同 Session ID 和 Sequence，发送至所有可用数据链路。
+- 相同报文使用相同 Session ID 和 Type Sequence，发送至所有可用数据链路。
 - 接收端以 64 位滑动窗口位图去重，支持有限乱序与序号回绕。
 - 优先交付首个有效副本；状态更新类测试报文不得让旧序号覆盖新状态。
 - 为控制流保留独立队列和发送预算；视频积压不能阻塞控制流。
@@ -154,14 +175,14 @@ D3 ─┘
 P = D0 XOR D1 XOR D2 XOR D3
 ```
 
-- 数据包立即发送，不必等待 FEC 组填满；每 4 个数据包生成 1 个冗余包。
+- 数据包立即发送，不必等待 FEC 组填满；发送端默认每 2–4 个数据包生成 1 个冗余包，`k = 1` 合法但不默认生成。
 - 最大组等待时间初始设为 5 ms（可调）；未满组超时时封闭当前组，发送实际 k 个数据包对应的冗余包（k=1 时为单包副本），下一数据包进入新组。
-- 每组 VIDEO 序列号连续（允许 32 位回绕），Block ID 为 0…k-1；数据包公共头 Block Count=0，FEC 包 Block Count=k、Block ID=k。冗余包的 Sequence 可填 Base Sequence，但不参与 VIDEO 去重/排序。
-- 以组内最大 RTP 包长度对其他数据做零填充；FEC 子头包含 Base Sequence 和 XOR Length Recovery（见 3.1）。若仅缺少块 j，则 `sequence = base + j (mod 2^32)`，原始长度为 Length Recovery 与其他已收到数据长度的异或；恢复 XOR 数据后按该长度截取，验证长度合法且不超过冗余数据大小。恢复的是原始 RTP 包，而非私有头。
-- 接收端以 `(Session ID, FEC Group ID)` 保存纠错状态，限制最多 32 个活动组（默认值）；以首次收到组内任一包起算，组等待最长 25 ms。组完成或超时后释放，迟到包不能重新创建已关闭的组。
+- 每组 VIDEO 的 Type Sequence 连续（允许 32 位回绕），组内第 i 个包为 `base + i`。VIDEO 包不携带任何 FEC 元数据；FEC 包使用独立的 FEC Type Sequence，不参与 VIDEO 去重 / 排序。
+- 以组内最大 RTP 包长度对其他数据做零填充；FEC Header 包含 Base Sequence、Packet Count 和 Len XOR（见 3.1）。若仅缺少块 j，则 `sequence = base + j (mod 2^32)`，原始长度为 Len XOR 与其他已收到数据长度的异或；恢复 XOR 数据后按该长度截取，验证长度合法且不超过冗余数据大小。恢复的是原始 RTP 包，而非私有头。
+- 接收端以 `(Session ID, Base Sequence)` 作为纠错组 key，限制最多 32 个活动组（默认值）；以首次收到组内任一包起算，组等待最长 25 ms。组完成或超时后释放，迟到包不能重新创建已关闭的组。
 - 视频重排序采用 **25 ms / 16 个包** 的硬上限（任一先触发即跳过缺口，交付可用后续包）；计时从首次观察到序列缺口开始，不能因后续包到达而重置。重复、已交付或迟到的包直接丢弃；超限时优先释放最早阻塞的缺口并记录指标。
 - FEC 与重排序共享缺口截止期，不串行叠加两次 25 ms 等待；超过该截止期的恢复数据不再交付。记录 FFplay/RTP 自身缓冲设置，避免将播放器缓冲误算为网关延迟。
-- 单个 XOR 冗余包最多恢复一个丢失的数据块；默认满组冗余为原始包数的 25%，实际字节开销及部分组开销需实测。
+- 单个 XOR 冗余包最多恢复一个丢失的数据块；满组冗余比例为 `1/k`（k=4 时 25%，k=2 时 50%），实际字节开销及部分组开销需实测。
 - Reed-Solomon、自适应冗余比例留作可选扩展。
 
 ### 3.5 `ctl_cli` — 本地管理与遥测
@@ -209,7 +230,7 @@ CLI 至少显示每条链路的 RTT、丢包率、抖动、发送权重、链路
 
 ### P1 — Protocol 与单链路传输（4–6h）
 
-- [ ] 创建 CMake 工程、Socket FD RAII 封装、24 B Header、FEC 6 B 子头和 1 B 探针 Link ID 编解码。
+- [ ] 创建 CMake 工程、Socket FD RAII 封装、13 B 公共头、7 B FEC Header 与 1 B Link ID 编解码。
 - [ ] 完成基本 UDP 转发与控制测试报文收发。
 - [ ] 接入 FFmpeg H.264 RTP，接收端使用 FFplay 播放（必要时配置 SDP）。
 - [ ] 完成协议边界、非法长度、序号回绕与 MTU 测试。
@@ -238,7 +259,7 @@ CLI 至少显示每条链路的 RTT、丢包率、抖动、发送权重、链路
 ### P4 — Video Scheduler 与 XOR FEC（10–15h）
 
 - [ ] 实现 WRR、动态权重更新、Pacing 与有界发送队列。
-- [ ] 实现 4+1 XOR FEC、5 ms 组超时、6 B 子头、长度恢复与部分组封闭规则。
+- [ ] 实现 4+1 XOR FEC、5 ms 组超时、7 B FEC Header、长度恢复与部分组封闭规则。
 - [ ] 实现最多 32 个活动 FEC 组、25 ms / 16 包重排上限、共享缺口截止期和资源回收。
 - [ ] 测试所有单块丢失位置、不等长包、不完整组（k=1/2/3）、双块丢失、FEC 丢失、序号回绕、迟到包及重排窗口超限。
 - [ ] 接入真实视频，比较调度与 FEC 的独立贡献。
