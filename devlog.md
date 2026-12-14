@@ -2,8 +2,8 @@
 
 ## Status
 
-Phase: **P1 in progress** — protocol encode/decode implemented and building; no unit tests yet.
-Last commit: `21ceb2c feat:implement protocal encode & decode`
+Phase: **P1 in progress** — protocol codec and `packet_decode` implemented; unit tests passing (225 checks).
+Last commit: `74a945b feat:optimize packet_decoce()`
 
 ## 2026-12-12
 
@@ -29,10 +29,16 @@ Last commit: `21ceb2c feat:implement protocal encode & decode`
 | Type values | CTRL=1, VIDEO=2, FEC=3, PROBE=4, PROBE_ACK=5 |
 | Build | `cmake --build` and `-DMULTIPATH_WERROR=ON` both pass |
 
+## 2026-12-14
+
+| Item | Result |
+|---|---|
+| Packet decode | `packet_decode()` validates lengths, common header and FEC header; fills `PacketView` |
+| FEC in view | `PacketView::fec_header` as `std::optional<FecHeader>`; cleared for non-FEC packets |
+| Unit tests | `tests/unit1.cpp`: header codec, validation and `packet_decode`; 225 checks pass |
+
 ## Next
 
-- unit test
-- decode_packet()
+- ~~decode_packet()~~
 - encode_packet()
-- Unit tests
 - UDP socket integration

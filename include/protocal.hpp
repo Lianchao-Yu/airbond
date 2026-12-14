@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <array>
+#include <optional>
 
 namespace multipath
 {
@@ -45,6 +46,8 @@ namespace multipath
     struct PacketView
     {
         CommonHeader common_header;
+        std::optional<FecHeader> fec_header;
+
 
         //Notice: The data which pointed by payload is read-only but the payload pointer itself is editable
         // *payload is point to the segment after the common header. [common_header]-[FEC header][data]
@@ -53,6 +56,7 @@ namespace multipath
         {
             return common_header.type == PacketType::FEC;
         }
+        
     };
 
     // Encode and decode functions for common header and FEC header
