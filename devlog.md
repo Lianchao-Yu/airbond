@@ -31,6 +31,7 @@ Last commit: `21ceb2c feat:implement protocal encode & decode`
 
 ## Next
 
+- unit test
 - decode_packet()
 - encode_packet()
 - Unit tests
