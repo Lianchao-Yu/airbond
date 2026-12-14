@@ -4,16 +4,18 @@ namespace multipath
 {
     bool write_uint32(uint8_t *buffer, uint32_t value) noexcept // write 4 bytes to buffer in big-endian order
     {
-        if (!buffer) return false;
+        if (!buffer)
+            return false;
         buffer[0] = static_cast<uint8_t>((value >> 24) & 0xFF);
         buffer[1] = static_cast<uint8_t>((value >> 16) & 0xFF);
         buffer[2] = static_cast<uint8_t>((value >> 8) & 0xFF);
         buffer[3] = static_cast<uint8_t>(value & 0xFF);
-        return true;    
+        return true;
     }
     bool read_uint32(const uint8_t *buffer, uint32_t &value) noexcept // read 4 bytes from buffer in big-endian order
     {
-        if(!buffer) return false;
+        if (!buffer)
+            return false;
         value = (static_cast<uint32_t>(buffer[0]) << 24) |
                 (static_cast<uint32_t>(buffer[1]) << 16) |
                 (static_cast<uint32_t>(buffer[2]) << 8) |
@@ -22,47 +24,54 @@ namespace multipath
     }
     bool write_uint16(uint8_t *buffer, uint16_t value) noexcept // write 2 bytes to buffer in big-endian order
     {
-        if (!buffer) return false;
-        buffer[0] = static_cast<uint8_t>(value>>8);
+        if (!buffer)
+            return false;
+        buffer[0] = static_cast<uint8_t>(value >> 8);
         buffer[1] = static_cast<uint8_t>(value);
-        return true;    
+        return true;
     }
     bool read_uint16(const uint8_t *buffer, uint16_t &value) noexcept // read 2 bytes from buffer in big-endian order
     {
-        if(!buffer) return false;
-        value = (static_cast<uint16_t>(buffer[0]) <<8) | static_cast<uint16_t>(buffer[1]);
+        if (!buffer)
+            return false;
+        value = (static_cast<uint16_t>(buffer[0]) << 8) | static_cast<uint16_t>(buffer[1]);
         return true;
-    } 
+    }
 
     bool encode_common_header(
         const CommonHeader &header,
         uint8_t *buffer,
         std::size_t buffer_size) noexcept
     {
-        if(!buffer || buffer_size < COMMON_HEADER_SIZE) return false;
+        if (!buffer || buffer_size < COMMON_HEADER_SIZE)
+            return false;
         buffer[0] = header.version;
         buffer[1] = static_cast<uint8_t>(header.type);
         write_uint32(buffer + 2, header.type_seq);
         buffer[6] = header.link_id;
-        write_uint32(buffer+7, header.session_id);
+        write_uint32(buffer + 7, header.session_id);
         write_uint16(buffer + 11, header.payload_length);
         return true;
     }
 
-    //The *buffer point to the first 0 byte of UDP payload
-    //The buffer_size represent the lenth of whole UDP packet length
+    // The *buffer point to the first 0 byte of UDP payload
+    // The buffer_size represent the lenth of whole UDP packet length
     bool decode_common_header(
         const uint8_t *buffer,
         std::size_t buffer_size,
         CommonHeader &header) noexcept
     {
-        if(!buffer || buffer_size < COMMON_HEADER_SIZE) return false;
+        if (!buffer || buffer_size < COMMON_HEADER_SIZE)
+            return false;
         header.version = buffer[0];
         header.type = static_cast<PacketType>(buffer[1]);
-        if(! read_uint32(buffer + 2, header.type_seq)) return false;
+        if (!read_uint32(buffer + 2, header.type_seq))
+            return false;
         header.link_id = buffer[6];
-        if(! read_uint32(buffer + 7, header.session_id)) return false;
-        if(! read_uint16(buffer + 11, header.payload_length)) return false;
+        if (!read_uint32(buffer + 7, header.session_id))
+            return false;
+        if (!read_uint16(buffer + 11, header.payload_length))
+            return false;
         return true;
     }
 
@@ -71,22 +80,25 @@ namespace multipath
         uint8_t *buffer,
         std::size_t buffer_size) noexcept
     {
-        if(!buffer || buffer_size < FEC_HEADER_SIZE) return false;
+        if (!buffer || buffer_size < FEC_HEADER_SIZE)
+            return false;
         write_uint32(buffer, header.base_seq);
         buffer[4] = header.packet_count;
         write_uint16(buffer + 5, header.length_xor);
         return true;
     }
 
-    //the *buffer point to the first 0 byte of FEC header, 
-    //buffer_size represent the length of payload after COMMON_HEADER
+    // the *buffer point to the first 0 byte of FEC header,
+    // buffer_size represent the length of payload after COMMON_HEADER
     bool decode_fec_header(
         const uint8_t *buffer,
         std::size_t buffer_size,
         FecHeader &header) noexcept
     {
-        if(!buffer || buffer_size < FEC_HEADER_SIZE) return false;
-        if(!read_uint32(buffer, header.base_seq)) return false;
+        if (!buffer || buffer_size < FEC_HEADER_SIZE)
+            return false;
+        if (!read_uint32(buffer, header.base_seq))
+            return false;
         header.packet_count = buffer[4];
         if (!read_uint16(buffer + 5, header.length_xor))
             return false;
@@ -112,26 +124,34 @@ namespace multipath
     bool validate_common_header(
         const CommonHeader &header) noexcept
     {
-        if(!validate_packet_type(header.type)) return false;
-        if(header.version != PROTOCOL_VERSION) return false;
-        if(header.link_id >= MAX_LINKS) return false;
+        if (!validate_packet_type(header.type))
+            return false;
+        if (header.version != PROTOCOL_VERSION)
+            return false;
+        if (header.link_id >= MAX_LINKS)
+            return false;
 
         switch (header.type)
         {
         case PacketType::CTRL:
-            if(header.payload_length == 0 || header.payload_length > MAX_CTRL_PAYLOAD) return false;
+            if (header.payload_length == 0 || header.payload_length > MAX_CTRL_PAYLOAD)
+                return false;
             break;
         case PacketType::VIDEO:
-            if(header.payload_length == 0 || header.payload_length > MAX_VIDEO_PAYLOAD) return false;
+            if (header.payload_length == 0 || header.payload_length > MAX_VIDEO_PAYLOAD)
+                return false;
             break;
         case PacketType::FEC:
-            if(header.payload_length <= FEC_HEADER_SIZE || header.payload_length > MAX_UDP_PAYLOAD - COMMON_HEADER_SIZE) return false;
+            if (header.payload_length <= FEC_HEADER_SIZE || header.payload_length > MAX_UDP_PAYLOAD - COMMON_HEADER_SIZE)
+                return false;
             break;
         case PacketType::PROBE:
-            if(header.payload_length != 0) return false;
+            if (header.payload_length != 0)
+                return false;
             break;
         case PacketType::PROBE_ACK:
-            if(header.payload_length != 0) return false;
+            if (header.payload_length != 0)
+                return false;
             break;
         default:
             return false;
@@ -139,37 +159,48 @@ namespace multipath
         return true;
     }
 
-
     bool validate_fec_header(
         const FecHeader &header) noexcept
     {
-        if(header.packet_count > MAX_FEC_GROUP_SIZE || header.packet_count == 0) return false;
+        if (header.packet_count > MAX_FEC_GROUP_SIZE || header.packet_count == 0)
+            return false;
         return true;
     }
 
-    //This function will be able to parse the UDP packet, and validate the header including
-    //Common header and FEC header, thus don't need to involk "validate_common_header()" or
-    //"validate_fec_header()" again when processing.
+    // Decodes and validates a complete UDP datagram,
+    // including the common header and optional FEC header.
+    //
+    // On success, updates view with the decoded packet.
+    // On failure, leaves view unchanged.
+    //
+    // The payload is not copied. The caller must ensure
+    // that udp_buffer remains valid while view is in use.
     bool packet_decode(const uint8_t *udp_buffer, std::size_t udp_buffer_size, PacketView &view) noexcept
     {
-        //1. Substract and validate the common header
-        CommonHeader commonHeader{};      
-        if(!udp_buffer || udp_buffer_size > MAX_UDP_PAYLOAD || udp_buffer_size < COMMON_HEADER_SIZE) return false;  //Check udp packet
-        if(!decode_common_header(udp_buffer, udp_buffer_size, commonHeader)) return false; //parse Protocal header
-        if(!validate_common_header(commonHeader)) return false; //validate common header
-        if(commonHeader.payload_length != udp_buffer_size - COMMON_HEADER_SIZE) return false; //double check the packet length 
+        // 1. Substract and validate the common header
+        PacketView tempView{};
+        if (!udp_buffer || udp_buffer_size > MAX_UDP_PAYLOAD || udp_buffer_size < COMMON_HEADER_SIZE)
+            return false; // Check udp packet
+        if (!decode_common_header(udp_buffer, udp_buffer_size, tempView.common_header))
+            return false; // decode common header
+        if (!validate_common_header(tempView.common_header))
+            return false; // validate common header
+        if (tempView.common_header.payload_length != udp_buffer_size - COMMON_HEADER_SIZE)
+            return false; // double check the packet length
 
-        //2. Case FEC type packet
-        if(commonHeader.type == PacketType::FEC)
+        // 2. Case FEC type packet
+        tempView.payload = udp_buffer + COMMON_HEADER_SIZE; // point to the first 0 byte after Common_Header
+        if (tempView.common_header.type == PacketType::FEC)
         {
             FecHeader fecHeader{};
-            if(!decode_fec_header(udp_buffer + COMMON_HEADER_SIZE, udp_buffer_size - COMMON_HEADER_SIZE, fecHeader)) return false;
-            if(!validate_fec_header(fecHeader)) return false;
+            if (!decode_fec_header(udp_buffer + COMMON_HEADER_SIZE, udp_buffer_size - COMMON_HEADER_SIZE, fecHeader))
+                return false;
+            if (!validate_fec_header(fecHeader))
+                return false;
+            tempView.fec_header = fecHeader;
         }
-        view.payload = udp_buffer + COMMON_HEADER_SIZE;
-        view.common_header = commonHeader;
+        view = tempView;
         return true;
     }
-
 
 } // namespace multipath
