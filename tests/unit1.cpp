@@ -15,6 +15,7 @@ namespace {
 using multipath::CommonHeader;
 using multipath::FecHeader;
 using multipath::PacketType;
+using multipath::PacketView;
 
 int g_checks = 0;
 int g_failed = 0;
@@ -314,6 +315,183 @@ void test_decode_rejects_short_buffers() {
     }
 }
 
+// ---------------------------------------------------------------- packet decode
+
+// Build [common header][payload] into buf; payload_length is filled in from payload_len.
+// Returns the total size, i.e. what recvfrom() would report.
+// payload == nullptr leaves the payload area zeroed (used to reserve space for FEC).
+std::size_t build_packet(uint8_t* buf, CommonHeader hdr,
+                         const uint8_t* payload, std::size_t payload_len) {
+    hdr.payload_length = static_cast<uint16_t>(payload_len);
+    multipath::encode_common_header(hdr, buf, multipath::MAX_UDP_PAYLOAD);
+    if (payload != nullptr && payload_len > 0) {
+        std::memcpy(buf + multipath::COMMON_HEADER_SIZE, payload, payload_len);
+    }
+    return multipath::COMMON_HEADER_SIZE + payload_len;
+}
+
+void test_packet_decode_data_packets() {
+    const uint8_t payload4[] = {0xDE, 0xAD, 0xBE, 0xEF};
+    const uint8_t payload10[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+
+    struct Case {
+        PacketType type;
+        const uint8_t* payload;
+        std::size_t len;
+    };
+    const Case cases[] = {
+        {PacketType::CTRL, payload4, sizeof(payload4)},
+        {PacketType::VIDEO, payload10, sizeof(payload10)},
+        {PacketType::PROBE, nullptr, 0},
+        {PacketType::PROBE_ACK, nullptr, 0},
+    };
+
+    for (const Case& c : cases) {
+        uint8_t buf[multipath::MAX_UDP_PAYLOAD] = {};
+        CommonHeader hdr = sample_header();
+        hdr.type = c.type;
+        const std::size_t total = build_packet(buf, hdr, c.payload, c.len);
+
+        PacketView view;
+        CHECK(multipath::packet_decode(buf, total, view));
+        CHECK(view.common_header.type == c.type);
+        CHECK(view.common_header.type_seq == hdr.type_seq);
+        CHECK(view.common_header.link_id == hdr.link_id);
+        CHECK(view.common_header.session_id == hdr.session_id);
+        CHECK(view.common_header.payload_length == c.len);
+        CHECK(view.payload == buf + multipath::COMMON_HEADER_SIZE);
+        CHECK(!view.fec_header.has_value());
+        CHECK(!view.has_fec_header());
+        if (c.len > 0) CHECK(std::memcmp(view.payload, c.payload, c.len) == 0);
+    }
+}
+
+void test_packet_decode_fec_packet() {
+    uint8_t buf[multipath::MAX_UDP_PAYLOAD] = {};
+    const uint8_t xor_data[5] = {0x10, 0x20, 0x30, 0x40, 0x50};
+    const std::size_t fec_payload_len = multipath::FEC_HEADER_SIZE + sizeof(xor_data);
+
+    CommonHeader hdr = sample_header();
+    hdr.type = PacketType::FEC;
+    const std::size_t total = build_packet(buf, hdr, nullptr, fec_payload_len);
+
+    FecHeader fec;
+    fec.base_seq = 0x11223344u;
+    fec.packet_count = 3;
+    fec.length_xor = 0xABCD;
+    CHECK(multipath::encode_fec_header(fec, buf + multipath::COMMON_HEADER_SIZE, fec_payload_len));
+    std::memcpy(buf + multipath::COMMON_HEADER_SIZE + multipath::FEC_HEADER_SIZE,
+                xor_data, sizeof(xor_data));
+
+    PacketView view;
+    CHECK(multipath::packet_decode(buf, total, view));
+    CHECK(view.has_fec_header());
+    CHECK(view.fec_header.has_value());
+    CHECK(view.fec_header->base_seq == fec.base_seq);
+    CHECK(view.fec_header->packet_count == fec.packet_count);
+    CHECK(view.fec_header->length_xor == fec.length_xor);
+    CHECK(view.common_header.payload_length == fec_payload_len);
+    CHECK(view.payload == buf + multipath::COMMON_HEADER_SIZE);
+    // XOR data starts right after the 7 B FEC header.
+    CHECK(std::memcmp(view.payload + multipath::FEC_HEADER_SIZE, xor_data, sizeof(xor_data)) == 0);
+}
+
+void test_packet_decode_view_reuse_clears_fec() {
+    // Decode a FEC packet, then a CTRL packet into the same view.
+    // The stale FecHeader from the first packet must be cleared.
+    uint8_t fec_buf[multipath::MAX_UDP_PAYLOAD] = {};
+    CommonHeader fec_hdr = sample_header();
+    fec_hdr.type = PacketType::FEC;
+    const std::size_t fec_total = build_packet(fec_buf, fec_hdr, nullptr, 10);
+    FecHeader fec;
+    fec.base_seq = 100;
+    fec.packet_count = 2;
+    fec.length_xor = 0x1234;
+    multipath::encode_fec_header(fec, fec_buf + multipath::COMMON_HEADER_SIZE, 10);
+
+    uint8_t ctrl_buf[multipath::MAX_UDP_PAYLOAD] = {};
+    CommonHeader ctrl_hdr = sample_header();
+    ctrl_hdr.type = PacketType::CTRL;
+    const uint8_t data[2] = {0xAA, 0xBB};
+    const std::size_t ctrl_total = build_packet(ctrl_buf, ctrl_hdr, data, sizeof(data));
+
+    PacketView view;
+    CHECK(multipath::packet_decode(fec_buf, fec_total, view));
+    CHECK(view.fec_header.has_value());
+
+    CHECK(multipath::packet_decode(ctrl_buf, ctrl_total, view));
+    CHECK(!view.fec_header.has_value());
+    CHECK(!view.has_fec_header());
+    CHECK(view.common_header.type == PacketType::CTRL);
+    CHECK(view.payload == ctrl_buf + multipath::COMMON_HEADER_SIZE);
+}
+
+void test_packet_decode_rejects_bad_input() {
+    uint8_t good[multipath::MAX_UDP_PAYLOAD] = {};
+    CommonHeader hdr = sample_header();
+    hdr.type = PacketType::CTRL;
+    const uint8_t data[4] = {1, 2, 3, 4};
+    const std::size_t total = build_packet(good, hdr, data, sizeof(data));
+
+    // Sentinel view: every failing call must leave it untouched.
+    PacketView view;
+    view.common_header.type = PacketType::VIDEO;
+    view.common_header.type_seq = 0xDEADBEEFu;
+    view.fec_header = FecHeader{};
+    view.fec_header->base_seq = 0xCAFEBABEu;
+    const uint8_t* sentinel_payload = view.payload;
+    auto unchanged = [&]() {
+        return view.common_header.type == PacketType::VIDEO &&
+               view.common_header.type_seq == 0xDEADBEEFu &&
+               view.fec_header.has_value() &&
+               view.fec_header->base_seq == 0xCAFEBABEu &&
+               view.payload == sentinel_payload;
+    };
+
+    CHECK(!multipath::packet_decode(nullptr, total, view));
+    CHECK(unchanged());
+    CHECK(!multipath::packet_decode(good, 0, view));
+    CHECK(unchanged());
+    CHECK(!multipath::packet_decode(good, multipath::COMMON_HEADER_SIZE - 1, view));
+    CHECK(unchanged());
+    CHECK(!multipath::packet_decode(good, total - 2, view));  // truncated payload
+    CHECK(unchanged());
+
+    uint8_t oversized[multipath::MAX_UDP_PAYLOAD + 1] = {};
+    CHECK(!multipath::packet_decode(oversized, sizeof(oversized), view));
+    CHECK(unchanged());
+
+    // Wrong protocol version.
+    uint8_t bad_ver[multipath::MAX_UDP_PAYLOAD] = {};
+    CommonHeader vhdr = hdr;
+    vhdr.version = 2;
+    const std::size_t vtotal = build_packet(bad_ver, vhdr, data, sizeof(data));
+    CHECK(!multipath::packet_decode(bad_ver, vtotal, view));
+    CHECK(unchanged());
+
+    // FEC packets with an illegal packet_count (must be 1..4).
+    uint8_t fec_buf[multipath::MAX_UDP_PAYLOAD] = {};
+    CommonHeader fhdr = hdr;
+    fhdr.type = PacketType::FEC;
+    const std::size_t ftotal = build_packet(fec_buf, fhdr, nullptr, 10);
+    FecHeader fec;
+    for (uint8_t bad_count : {uint8_t{0}, uint8_t{5}}) {
+        fec.packet_count = bad_count;
+        multipath::encode_fec_header(fec, fec_buf + multipath::COMMON_HEADER_SIZE, 10);
+        CHECK(!multipath::packet_decode(fec_buf, ftotal, view));
+        CHECK(unchanged());
+    }
+
+    // FEC packet without XOR data (payload_length == 7) is rejected.
+    uint8_t tiny_fec[multipath::MAX_UDP_PAYLOAD] = {};
+    const std::size_t ttotal = build_packet(tiny_fec, fhdr, nullptr, multipath::FEC_HEADER_SIZE);
+    fec.packet_count = 2;
+    multipath::encode_fec_header(fec, tiny_fec + multipath::COMMON_HEADER_SIZE,
+                                 multipath::FEC_HEADER_SIZE);
+    CHECK(!multipath::packet_decode(tiny_fec, ttotal, view));
+    CHECK(unchanged());
+}
+
 }  // namespace
 
 int main() {
@@ -329,6 +507,10 @@ int main() {
     run("validate payload length bounds", test_validate_payload_length_bounds);
     run("validate FEC header", test_validate_fec_header);
     run("decode rejects short buffers", test_decode_rejects_short_buffers);
+    run("packet_decode data packets", test_packet_decode_data_packets);
+    run("packet_decode FEC packet", test_packet_decode_fec_packet);
+    run("packet_decode view reuse clears FEC", test_packet_decode_view_reuse_clears_fec);
+    run("packet_decode rejects bad input", test_packet_decode_rejects_bad_input);
 
     std::printf("\n%d/%d checks passed\n", g_checks - g_failed, g_checks);
     return g_failed == 0 ? 0 : 1;
