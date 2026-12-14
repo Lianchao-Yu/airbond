@@ -49,6 +49,8 @@ namespace multipath
         return true;
     }
 
+    //The *buffer point to the first 0 byte of UDP payload
+    //The buffer_size represent the lenth of whole UDP packet length
     bool decode_common_header(
         const uint8_t *buffer,
         std::size_t buffer_size,
@@ -76,6 +78,8 @@ namespace multipath
         return true;
     }
 
+    //the *buffer point to the first 0 byte of FEC header, 
+    //buffer_size represent the length of payload after COMMON_HEADER
     bool decode_fec_header(
         const uint8_t *buffer,
         std::size_t buffer_size,
@@ -135,11 +139,37 @@ namespace multipath
         return true;
     }
 
+
     bool validate_fec_header(
         const FecHeader &header) noexcept
     {
         if(header.packet_count > MAX_FEC_GROUP_SIZE || header.packet_count == 0) return false;
         return true;
     }
+
+    //This function will be able to parse the UDP packet, and validate the header including
+    //Common header and FEC header, thus don't need to involk "validate_common_header()" or
+    //"validate_fec_header()" again when processing.
+    bool packet_decode(const uint8_t *udp_buffer, std::size_t udp_buffer_size, PacketView &view) noexcept
+    {
+        //1. Substract and validate the common header
+        CommonHeader commonHeader{};      
+        if(!udp_buffer || udp_buffer_size > MAX_UDP_PAYLOAD || udp_buffer_size < COMMON_HEADER_SIZE) return false;  //Check udp packet
+        if(!decode_common_header(udp_buffer, udp_buffer_size, commonHeader)) return false; //parse Protocal header
+        if(!validate_common_header(commonHeader)) return false; //validate common header
+        if(commonHeader.payload_length != udp_buffer_size - COMMON_HEADER_SIZE) return false; //double check the packet length 
+
+        //2. Case FEC type packet
+        if(commonHeader.type == PacketType::FEC)
+        {
+            FecHeader fecHeader{};
+            if(!decode_fec_header(udp_buffer + COMMON_HEADER_SIZE, udp_buffer_size - COMMON_HEADER_SIZE, fecHeader)) return false;
+            if(!validate_fec_header(fecHeader)) return false;
+        }
+        view.payload = udp_buffer + COMMON_HEADER_SIZE;
+        view.common_header = commonHeader;
+        return true;
+    }
+
 
 } // namespace multipath

@@ -45,7 +45,10 @@ namespace multipath
     struct PacketView
     {
         CommonHeader common_header;
-        const uint8_t *payload = nullptr; // Point to the segment after the common header. [common_header]-[FEC header][data]
+
+        //Notice: The data which pointed by payload is read-only but the payload pointer itself is editable
+        // *payload is point to the segment after the common header. [common_header]-[FEC header][data]
+        const uint8_t *payload = nullptr; 
         bool has_fec_header() const noexcept
         {
             return common_header.type == PacketType::FEC;
@@ -53,7 +56,6 @@ namespace multipath
     };
 
     // Encode and decode functions for common header and FEC header
-
     bool encode_common_header(
         const CommonHeader &header,
         uint8_t *buffer,
@@ -81,6 +83,10 @@ namespace multipath
 
     bool validate_fec_header(
         const FecHeader &header) noexcept;
+
+    //Packet endode/decode functions
+    bool packet_encode() noexcept;
+    bool packet_decode(const uint8_t *udp_buffer, std::size_t udp_buffer_size, PacketView &view) noexcept;
 
     bool write_uint32(uint8_t *buffer, uint32_t value) noexcept;       // write 4 bytes to buffer in big-endian order
     bool read_uint32(const uint8_t *buffer, uint32_t &value) noexcept; // read 4 bytes from buffer in big-endian order
