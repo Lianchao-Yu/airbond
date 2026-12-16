@@ -238,14 +238,59 @@ CLI 至少显示每条链路的 RTT、丢包率、抖动、发送权重、链路
 
 **验收：** Pi 5 到 Receiver 的真实视频可播放；合法报文正确解析，非法报文被拒绝。
 
-### P2 — Link Manager 与双链路通信（6–8h）
+### P2 — Linux Multi-Link Transport（6–8h）
 
-- [ ] 实现每接口 Socket、非阻塞 epoll Reactor 与 timerfd。
-- [ ] 实现探针与回包、EWMA、状态机、链路恢复。
-- [ ] 实现静态 Round Robin，并验证双路径同时承载视频流。
-- [ ] 按 Session ID + Link ID 管理对端映射；模拟源端口变化与旧探针乱序，验证映射刷新及原路径 ACK。
+> 目标：把 P1 的单链路协议验证升级为 Linux 多链路传输层——一个 epoll Reactor 管理每条物理链路各自的 UDP Socket，完成探测、状态评估与故障切换。
 
-**验收：** 两条链路可同时发送；状态正确随断链、弱网与恢复改变。
+| 子阶段 | 核心任务 | 技术点 | 状态 |
+|---|---|---|---|
+| P2.1 | 单链路 UDP 收发 | Socket、bind、sendto、recvfrom | 未开始 |
+| P2.2 | Socket 资源管理 | RAII、文件描述符、Move Semantics | 未开始 |
+| P2.3 | 双物理链路通信 | SO_BINDTODEVICE、Linux Routing | 未开始 |
+| P2.4 | 非阻塞事件循环 | epoll、O_NONBLOCK | 未开始 |
+| P2.5 | 链路探测与超时 | timerfd、单调时钟、RTT | 未开始 |
+| P2.6 | 链路状态管理 | ACTIVE / DEGRADED / DOWN | 未开始 |
+| P2.7 | 批量报文收发 | recvmmsg、sendmmsg | 未开始 |
+
+**P2.1 单链路 UDP 收发**
+
+- [ ] 创建 UDP Socket，绑定 `eth0` 地址，完成 `sendto` / `recvfrom` 回显。
+- [ ] 校验单包上限 1200 B，处理截断与错误返回。
+
+**P2.2 Socket 资源管理**
+
+- [ ] `SocketFd` RAII 封装：禁止拷贝、支持移动、析构关闭。
+- [ ] 移动后源对象不再持有 fd；错误路径不泄漏。
+
+**P2.3 双物理链路通信**
+
+- [ ] 每条链路独立 Socket，用 `SO_BINDTODEVICE` 绑定 `eth0` / `wlan0`。
+- [ ] 用 `ip route` / `tcpdump` 验证去程与回程都走对应接口。
+- [ ] 静态 Round Robin 同时承载视频/测试流。
+
+**P2.4 非阻塞事件循环**
+
+- [ ] `O_NONBLOCK` + level-triggered `epoll` 单线程 Reactor。
+- [ ] 正确处理 `EAGAIN` / `EINTR`，空闲时不忙等。
+
+**P2.5 链路探测与超时**
+
+- [ ] `timerfd` 周期发送 PROBE，记录 `(Link ID, Type Sequence) → 发送时刻`。
+- [ ] 校验 PROBE_ACK（Link ID + 序号）后更新 RTT / 丢包 / 抖动。
+- [ ] 使用单调时钟，按模 2^32 比较探针新旧序号。
+- [ ] 按 `Session ID + Link ID` 管理对端映射，模拟源端口变化与旧探针乱序。
+
+**P2.6 链路状态管理**
+
+- [ ] `ACTIVE / DEGRADED / DOWN` 状态机，EWMA 平滑与恢复迟滞。
+- [ ] 手动 down/up 与自动状态分开；断链、弱网、恢复时状态正确切换。
+
+**P2.7 批量报文收发**
+
+- [ ] 用 `sendmmsg` / `recvmmsg` 替代单包收发，正确处理部分完成与 `EAGAIN`。
+
+**验收：** 两条链路可同时收发（每接口 Socket 非阻塞 epoll）；探针 RTT/丢包/抖动统计正确；
+状态随断链、弱网与恢复正确改变；一条链路断开时另一条仍正常承载业务。
 
 ### P3 — Control Engine（4–6h）
 
