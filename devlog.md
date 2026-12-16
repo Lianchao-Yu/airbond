@@ -2,8 +2,8 @@
 
 ## Status
 
-Phase: **P1 in progress** — protocol codec and `packet_decode` implemented; unit tests passing (225 checks).
-Last commit: `74a945b feat:optimize packet_decoce()`
+Phase: **P1 in progress** — protocol encode/decode implemented; unit tests passing (395 checks).
+Last commit: `935b4d0 test: organize tests by category and add packet_encode coverage`
 
 ## 2026-12-12
 
@@ -37,8 +37,16 @@ Last commit: `74a945b feat:optimize packet_decoce()`
 | FEC in view | `PacketView::fec_header` as `std::optional<FecHeader>`; cleared for non-FEC packets |
 | Unit tests | `tests/unit1.cpp`: header codec, validation and `packet_decode`; 225 checks pass |
 
+## 2026-12-15
+
+| Item | Result |
+|---|---|
+| Packet encode | `packet_encode()` with `PacketSend`: validates headers/lengths, writes common header, FEC header and data |
+| Tests | organized as golden bytes / round-trip / negative / boundary / robustness; 395 checks pass |
+| Checks | `-Werror` build clean; ASan + UBSan clean |
+
 ## Next
 
 - ~~decode_packet()~~
-- encode_packet()
+- ~~encode_packet()~~
 - UDP socket integration
