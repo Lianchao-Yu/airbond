@@ -42,7 +42,8 @@ namespace multipath
         uint8_t packet_count = 0;
         uint16_t length_xor = 0;
     };
-
+    
+    //packerview is constructed for receiver to use
     struct PacketView
     {
         CommonHeader common_header;
@@ -50,13 +51,20 @@ namespace multipath
 
 
         //Notice: The data which pointed by payload is read-only but the payload pointer itself is editable
-        // *payload is point to the segment after the common header. [common_header]-[FEC header][data]
-        const uint8_t *payload = nullptr; 
+        const uint8_t *payload = nullptr;     // *payload is point to the segment after the common header. [common_header]-[FEC header][data]
         bool has_fec_header() const noexcept
         {
             return common_header.type == PacketType::FEC;
         }
-        
+    };
+
+    //packetsend is constructed for sender to use
+    struct PacketSend
+    {
+        CommonHeader common_header{};
+        std::optional<FecHeader> fec_header;
+        const uint8_t *data = nullptr; //*data is point to the data follow the each header [common_header][fec_header]->[data]
+        std::size_t data_size = 0;      //data_size is the length of data [common_header][fec_header]->[data] 
     };
 
     // Encode and decode functions for common header and FEC header
@@ -89,9 +97,8 @@ namespace multipath
         const FecHeader &header) noexcept;
 
     //Packet endode/decode functions
-    bool packet_encode() noexcept;
     bool packet_decode(const uint8_t *udp_buffer, std::size_t udp_buffer_size, PacketView &view) noexcept;
-
+    bool packet_encode(const PacketSend &packet, uint8_t *udp_buffer, std::size_t udp_buffer_size) noexcept;
     bool write_uint32(uint8_t *buffer, uint32_t value) noexcept;       // write 4 bytes to buffer in big-endian order
     bool read_uint32(const uint8_t *buffer, uint32_t &value) noexcept; // read 4 bytes from buffer in big-endian order
     bool write_uint16(uint8_t *buffer, uint16_t value) noexcept;       // write 2 bytes to buffer in big-endian order
