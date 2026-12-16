@@ -175,7 +175,7 @@ namespace multipath
     //
     // The payload is not copied. The caller must ensure
     // that udp_buffer remains valid while view is in use.
-    //udp_buffer_size:actual packet size
+    // udp_buffer_size:actual packet size
     bool packet_decode(const uint8_t *udp_buffer, std::size_t udp_buffer_size, PacketView &view) noexcept
     {
         // 1. Substract and validate the common header
@@ -204,45 +204,56 @@ namespace multipath
         return true;
     }
 
-    //encodes a complete UDP datagram, including the common header and optional FEC header.
-    //udp buffer size: the capacity of UDP buffer
-    bool packet_encode(const PacketSend &packet, 
-         uint8_t *udp_buffer, std::size_t udp_buffer_size) noexcept
+    // Encodes a complete MultiPath packet into a UDP payload.
+    // Includes the common header, optional FEC header,
+    // and actual application data.
+    // udp_buffer_size: writable capacity of the output buffer.
+    bool packet_encode(const PacketSend &packet,
+                       uint8_t *udp_buffer, std::size_t udp_buffer_size) noexcept
     {
         std::size_t offset = 0;
         // ============== Validate ======================
-        
-        //check packet size
-        if (!udp_buffer || udp_buffer_size < packet.common_header.payload_length + COMMON_HEADER_SIZE) return false;
+
+        // check packet size
+        if (!udp_buffer || udp_buffer_size < packet.common_header.payload_length + COMMON_HEADER_SIZE)
+            return false;
         // validate common header
-        if (!validate_common_header(packet.common_header)) return false;
+        if (!validate_common_header(packet.common_header))
+            return false;
         // validate fec header
         const bool is_fec = packet.common_header.type == PacketType::FEC;
-        if (is_fec != packet.fec_header.has_value()) return false;
-        if (is_fec && !validate_fec_header(packet.fec_header.value())) return false;
+        if (is_fec != packet.fec_header.has_value())
+            return false;
+        if (is_fec && !validate_fec_header(packet.fec_header.value()))
+            return false;
 
         // Calculate header size
         const std::size_t header_size = COMMON_HEADER_SIZE + (is_fec ? FEC_HEADER_SIZE : 0);
+
+        // data length check
+        if (packet.data_size > MAX_UDP_PAYLOAD - header_size)
+            return false; // ensure the length is less than limitation
+
         const std::size_t packet_size = header_size + packet.data_size;
-
-        //data length check
-        if(packet.data_size > MAX_UDP_PAYLOAD - header_size) return false; //ensure the length is less than limitation
-        if(packet_size != packet.common_header.payload_length + COMMON_HEADER_SIZE) return false; //payload length consistancy check
-
+        if (packet_size != packet.common_header.payload_length + COMMON_HEADER_SIZE)
+            return false; // payload length consistancy check
+        if (packet.data_size > 0 && !packet.data)
+            return false; // check data exist
 
         // ============ Encode header =======================
-        if (!encode_common_header(packet.common_header, udp_buffer + offset, udp_buffer_size)) return false;
+        if (!encode_common_header(packet.common_header, udp_buffer + offset, udp_buffer_size))
+            return false;
         offset += COMMON_HEADER_SIZE;
-        if(is_fec)
+        if (is_fec)
         {
-            if(!encode_fec_header(packet.fec_header.value(), udp_buffer + offset, udp_buffer_size - COMMON_HEADER_SIZE))  return false; //encode fec header
+            if (!encode_fec_header(packet.fec_header.value(), udp_buffer + offset, udp_buffer_size - COMMON_HEADER_SIZE))
+                return false; // encode fec header
             offset += FEC_HEADER_SIZE;
         }
-       
-        //if data exist
+
+        // if data exist
         if (packet.data_size > 0)
         {
-            if (!packet.data) return false; // ensure data exist
             std::memcpy(udp_buffer + offset, packet.data, packet.data_size);
         }
         return true;
