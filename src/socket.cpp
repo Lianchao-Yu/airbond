@@ -50,9 +50,16 @@ void SocketFd::reset(int new_fd) noexcept {
     fd_ = new_fd;
 }
 
-bool SocketFd::create_udp(SocketFd &out) noexcept {
+bool SocketFd::create_udp(SocketFd &out, bool nonblocking) noexcept {
     int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return false;
+    if (nonblocking) {
+        int flags = ::fcntl(fd, F_GETFL, 0);
+        if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+            ::close(fd);
+            return false;
+        }
+    }
     out.reset(fd);
     return true;
 }

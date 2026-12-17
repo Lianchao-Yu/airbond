@@ -9,7 +9,7 @@
 //                        [--count N] [--timeout-ms T]
 
 #include "socket.hpp"
-
+#include "Epoll.hpp"
 #include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
@@ -88,7 +88,7 @@ bool assign_peers(const std::string &spec, std::vector<Link> &links) {
 // Create + pin to device + bind local address for every link. Port 0 = kernel picks.
 bool open_links(std::vector<Link> &links, uint16_t port) {
     for (Link &link : links) {
-        if (!SocketFd::create_udp(link.sock) ||
+        if (!SocketFd::create_udp(link.sock, true) ||
             !link.sock.bind_to_device(link.iface.c_str()) ||
             !link.sock.bind_ipv4(link.local_ip.c_str(), port)) {
             std::fprintf(stderr, "link %s: bind_to_device/bind %s failed: %s\n",
@@ -99,48 +99,86 @@ bool open_links(std::vector<Link> &links, uint16_t port) {
     return true;
 }
 
+// Listen on all links and echo datagrams back to their sender.
+// Level-triggered epoll; sockets are non-blocking so each ready socket is
+// drained until EAGAIN.
 int run_listen(std::vector<Link> &links, uint16_t port, int count) {
     if (!open_links(links, port)) return 1;
 
-    std::vector<pollfd> fds;
-    for (const Link &link : links) {
-        std::printf("[listen] link=%s local=%s:%u\n", link.iface.c_str(),
-                    link.local_ip.c_str(), port);
-        fds.push_back(pollfd{link.sock.get(), POLLIN, 0});
+    multipath::EpollFd epoll;
+    if (!epoll.create()) {
+        std::perror("epoll_create1");
+        return 1;
+    }
+
+    for (std::size_t i = 0; i < links.size(); ++i) {
+        std::printf("[listen] link=%s local=%s:%u\n", links[i].iface.c_str(),
+                    links[i].local_ip.c_str(), port);
+        // data.u32 stores the index into `links`.
+        if (!epoll.add(links[i].sock.get(), EPOLLIN, static_cast<uint32_t>(i))) {
+            std::perror("epoll_ctl(ADD)");
+            return 1;
+        }
     }
     std::printf("[listen] waiting for datagrams (Ctrl-C to stop)\n");
 
+    constexpr int kMaxEvents = 16;
+    epoll_event events[kMaxEvents];
     int echoed = 0;
+
     while (count <= 0 || echoed < count) {
-        if (::poll(fds.data(), fds.size(), -1) < 0) {
-            if (errno == EINTR) continue;
-            std::perror("poll");
+        const int ready = epoll.wait(events, kMaxEvents, -1);
+        if (ready < 0) {
+            std::perror("epoll_wait");
             return 1;
         }
-        for (std::size_t i = 0; i < fds.size(); ++i) {
-            if (!(fds[i].revents & POLLIN)) continue;
 
-            uint8_t buf[2048];
-            sockaddr_in from{};
-            const ssize_t n = links[i].sock.recv_from(buf, sizeof(buf), &from);
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                std::perror("recv_from");
+        for (int i = 0; i < ready; ++i) {
+            const uint32_t tag = events[i].data.u32;
+            if (tag >= links.size()) {
+                std::fprintf(stderr, "epoll_wait: bad tag %u\n", tag);
                 continue;
             }
-
-            char ip[INET_ADDRSTRLEN] = {};
-            ::inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip));
-            const uint16_t from_port = ntohs(from.sin_port);
-            std::printf("[rx] link=%s from=%s:%u len=%zd\n", links[i].iface.c_str(), ip,
-                        from_port, n);
-
-            // Echo back to the sender through the same pinned socket.
-            if (links[i].sock.send_to(ip, from_port, buf, static_cast<std::size_t>(n)) != n) {
-                std::perror("send_to(echo)");
+            if (!(events[i].events & EPOLLIN)) {
+                std::fprintf(stderr, "link=%s: unexpected epoll event 0x%x\n",
+                             links[tag].iface.c_str(), events[i].events);
                 continue;
             }
-            ++echoed;
+            Link &link = links[tag];
+
+            // Non-blocking socket: drain every queued datagram on this link.
+            for (;;) {
+                uint8_t buf[2048];
+                sockaddr_in from{};
+                const ssize_t len = link.sock.recv_from(buf, sizeof(buf), &from);
+                if (len < 0) {
+                    if (errno == EINTR) continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;  // queue empty
+                    std::perror("recv_from");
+                    break;
+                }
+
+                char from_ip[INET_ADDRSTRLEN] = {};
+                if (!::inet_ntop(AF_INET, &from.sin_addr, from_ip, sizeof(from_ip))) {
+                    std::perror("inet_ntop");
+                    continue;
+                }
+                const uint16_t from_port = ntohs(from.sin_port);
+                std::printf("[recv] link=%s from=%s:%u len=%zd\n", link.iface.c_str(),
+                            from_ip, from_port, len);
+
+                // Echo back to the sender through the same pinned socket.
+                if (link.sock.send_to(from_ip, from_port, buf,
+                                      static_cast<std::size_t>(len)) != len) {
+                    if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                        std::perror("send_to(echo)");
+                    }
+                } else {
+                    ++echoed;
+                }
+                if (count > 0 && echoed >= count) break;
+            }
+            if (count > 0 && echoed >= count) break;
         }
     }
     return 0;

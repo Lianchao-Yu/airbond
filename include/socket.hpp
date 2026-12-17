@@ -1,10 +1,10 @@
 #pragma once
-
+#include <fcntl.h>
 #include <cstddef>
 #include <cstdint>
 #include <netinet/in.h>
 #include <sys/socket.h>
-
+#include <sys/epoll.h>
 namespace multipath
 {
     // RAII owner of a file descriptor (socket / epoll / timerfd).
@@ -29,7 +29,7 @@ namespace multipath
         void reset(int new_fd = -1) noexcept;      // close current fd and take new_fd
 
         // Create an unbound IPv4 UDP socket (SOCK_CLOEXEC: not leaked to exec'd children).
-        static bool create_udp(SocketFd& out) noexcept;
+        static bool create_udp(SocketFd& out, bool nonblocking = false) noexcept;
 
         // Pin the socket to a network interface (SO_BINDTODEVICE, Linux only).
         // Call before bind/send_to. Returns false on error (errno is set).
