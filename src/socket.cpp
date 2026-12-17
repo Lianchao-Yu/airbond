@@ -57,6 +57,21 @@ bool SocketFd::create_udp(SocketFd &out) noexcept {
     return true;
 }
 
+bool SocketFd::bind_to_device(const char *iface) noexcept {
+    if (fd_ < 0) {
+        errno = EBADF;
+        return false;
+    }
+    if (!iface || iface[0] == '\0') {
+        errno = EINVAL;
+        return false;
+    }
+    // SO_BINDTODEVICE takes the interface name, length without the trailing NUL.
+    const std::size_t len = std::strlen(iface);
+    return ::setsockopt(fd_, SOL_SOCKET, SO_BINDTODEVICE, iface,
+                        static_cast<socklen_t>(len)) == 0;
+}
+
 bool SocketFd::bind_ipv4(const char *ip, uint16_t port) noexcept {
     if (fd_ < 0) {
         errno = EBADF;
@@ -89,7 +104,8 @@ ssize_t SocketFd::send_to(const char *ip, uint16_t port,
                     reinterpret_cast<const sockaddr *>(&addr), sizeof(addr));
 }
 
-ssize_t SocketFd::recv_from(uint8_t *buf, std::size_t cap) noexcept {
+ssize_t SocketFd::recv_from(uint8_t *buf, std::size_t cap,
+                            sockaddr_in *from) noexcept {
     if (fd_ < 0) {
         errno = EBADF;
         return -1;
@@ -98,7 +114,10 @@ ssize_t SocketFd::recv_from(uint8_t *buf, std::size_t cap) noexcept {
         errno = EINVAL;
         return -1;
     }
-    return ::recvfrom(fd_, buf, cap, 0, nullptr, nullptr);
+    socklen_t from_len = sizeof(sockaddr_in);
+    return ::recvfrom(fd_, buf, cap, 0,
+                      from ? reinterpret_cast<sockaddr *>(from) : nullptr,
+                      from ? &from_len : nullptr);
 }
 
 }  // namespace multipath

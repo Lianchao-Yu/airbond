@@ -13,6 +13,7 @@
 #include "protocal.hpp"
 #include "socket.hpp"
 
+#include <arpa/inet.h>
 #include <array>
 #include <cerrno>
 #include <cstdint>
@@ -705,8 +706,14 @@ void test_udp_loopback_send_recv() {
     CHECK(client.send_to("127.0.0.1", server_port, ping, sizeof(ping)) ==
           static_cast<ssize_t>(sizeof(ping)));
     uint8_t buf[64] = {};
-    CHECK(server.recv_from(buf, sizeof(buf)) == static_cast<ssize_t>(sizeof(ping)));
+    sockaddr_in from{};
+    CHECK(server.recv_from(buf, sizeof(buf), &from) == static_cast<ssize_t>(sizeof(ping)));
     CHECK(std::memcmp(buf, ping, sizeof(ping)) == 0);
+    // recv_from also reports where the datagram came from.
+    char from_ip[INET_ADDRSTRLEN] = {};
+    CHECK(::inet_ntop(AF_INET, &from.sin_addr, from_ip, sizeof(from_ip)) != nullptr);
+    CHECK(std::strcmp(from_ip, "127.0.0.1") == 0);
+    CHECK(ntohs(from.sin_port) == client_port);
 
     // server -> client
     const uint8_t pong[] = {9, 8, 7};
@@ -719,6 +726,28 @@ void test_udp_loopback_send_recv() {
     // Nothing pending: recv times out with EAGAIN/EWOULDBLOCK.
     CHECK(client.recv_from(reply, sizeof(reply)) == -1);
     CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+}
+
+void test_udp_bind_to_device() {
+    // Pinning to "lo" (SO_BINDTODEVICE) must still allow loopback traffic.
+    multipath::SocketFd sock;
+    CHECK(multipath::SocketFd::create_udp(sock));
+    CHECK(sock.bind_to_device("lo"));
+    CHECK(sock.bind_ipv4("127.0.0.1", 0));
+
+    // Unknown interface -> ENODEV; empty/null name -> EINVAL; invalid fd -> EBADF.
+    multipath::SocketFd other;
+    CHECK(multipath::SocketFd::create_udp(other));
+    CHECK(!other.bind_to_device("no_such_if0"));
+    CHECK(errno == ENODEV);
+    CHECK(!other.bind_to_device(""));
+    CHECK(errno == EINVAL);
+    CHECK(!other.bind_to_device(nullptr));
+    CHECK(errno == EINVAL);
+
+    multipath::SocketFd closed;
+    CHECK(!closed.bind_to_device("lo"));
+    CHECK(errno == EBADF);
 }
 
 }  // namespace
@@ -757,6 +786,7 @@ int main() {
 
     section("6. UDP loopback (P2.2)");
     run("udp create / bind / sendto / recvfrom", test_udp_loopback_send_recv);
+    run("udp SO_BINDTODEVICE", test_udp_bind_to_device);
 
     std::printf("\n%d/%d checks passed\n", g_checks - g_failed, g_checks);
     return g_failed == 0 ? 0 : 1;

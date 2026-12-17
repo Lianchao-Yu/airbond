@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <netinet/in.h>
 #include <sys/socket.h>
 
 namespace multipath
@@ -30,6 +31,10 @@ namespace multipath
         // Create an unbound IPv4 UDP socket (SOCK_CLOEXEC: not leaked to exec'd children).
         static bool create_udp(SocketFd& out) noexcept;
 
+        // Pin the socket to a network interface (SO_BINDTODEVICE, Linux only).
+        // Call before bind/send_to. Returns false on error (errno is set).
+        bool bind_to_device(const char* iface) noexcept;
+
         // Bind to an IPv4 address. Port 0 lets the kernel pick a free port.
         // Returns false on error (errno is set).
         bool bind_ipv4(const char* ip, uint16_t port) noexcept;
@@ -38,9 +43,11 @@ namespace multipath
         ssize_t send_to(const char* ip, uint16_t port,
                         const uint8_t* data, std::size_t len) noexcept;
 
-        // Receive one datagram into buf (up to cap bytes). Returns bytes received,
-        // or -1 on error/timeout (errno is set; timeout gives EAGAIN).
-        ssize_t recv_from(uint8_t* buf, std::size_t cap) noexcept;
+        // Receive one datagram into buf (up to cap bytes). If from != nullptr it
+        // is filled with the sender's address. Returns bytes received, or -1 on
+        // error/timeout (errno is set; timeout gives EAGAIN).
+        ssize_t recv_from(uint8_t* buf, std::size_t cap,
+                          sockaddr_in* from = nullptr) noexcept;
 
     private:
         int fd_ = -1;
