@@ -2,8 +2,8 @@
 
 ## Status
 
-Phase: **P1 in progress** — protocol encode/decode implemented; unit tests passing (395 checks).
-Last commit: `935b4d0 test: organize tests by category and add packet_encode coverage`
+Phase: **P2 in progress** — P2.1–P2.3 done (Socket RAII, single-link UDP, dual-link SO_BINDTODEVICE); 426 checks pass.
+Last commit: `4f0323e feat: add SO_BINDTODEVICE and dual-link UDP echo test (P2.3)`
 
 ## 2026-12-12
 
@@ -44,6 +44,14 @@ Last commit: `935b4d0 test: organize tests by category and add packet_encode cov
 | Packet encode | `packet_encode()` with `PacketSend`: validates headers/lengths, writes common header, FEC header and data |
 | Tests | organized as golden bytes / round-trip / negative / boundary / robustness; 395 checks pass |
 | Checks | `-Werror` build clean; ASan + UBSan clean |
+
+## 2026-12-17
+
+| Item | Result |
+|---|---|
+| P2.1 Socket RAII | `SocketFd`: move-only, RAII close, `SOCK_CLOEXEC` |
+| P2.2 Single-link UDP | `create_udp` / `bind_ipv4` / `send_to` / `recv_from`; loopback test passes (426 checks) |
+| P2.3 Dual-link UDP | `bind_to_device()` (`SO_BINDTODEVICE`); `udp_link_test` + `win_udp_link.ps1`; Pi↔PC both links 5/5 echoed, verified by tcpdump on eth0/wlan0 |
 
 ## Next
 
