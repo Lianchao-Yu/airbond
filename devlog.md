@@ -49,4 +49,13 @@ Last commit: `935b4d0 test: organize tests by category and add packet_encode cov
 
 - ~~decode_packet()~~
 - ~~encode_packet()~~
-- UDP socket integration
+- ~~UDP socket integration~~
+
+- P2.1	UDP Socket 封装	RAII、文件描述符	2–3h
+- P2.2	单链路协议收发	bind、sendto、recvfrom	1–2h
+- P2.3	多物理链路绑定	SO_BINDTODEVICE、Routing	2–4h
+- P2.4	非阻塞事件循环	epoll、O_NONBLOCK	2–3h
+- P2.5	链路探测	timerfd、RTT、EWMA	3–4h
+- P2.6	链路状态机	超时、故障检测、重连	2–3h
+- P2.7	批量 I/O 优化	recvmmsg、sendmmsg	2–3h
+- P2.8	集成与故障测试	tc netem、Wireshark	2–4h

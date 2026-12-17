@@ -260,6 +260,3 @@ namespace multipath
     }
 
 } // namespace multipath
-
-
-  
