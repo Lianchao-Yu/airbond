@@ -11,11 +11,16 @@
 // test, and main() returns non-zero if anything failed (so ctest sees it).
 
 #include "protocal.hpp"
+#include "socket.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 
 namespace {
 
@@ -664,6 +669,58 @@ void test_sanitizer_arbitrary_and_truncated() {
     }
 }
 
+// ================================================================ 6. UDP loopback (P2.2)
+
+// Port the kernel assigned to a socket bound with port 0.
+uint16_t bound_port(const multipath::SocketFd& sock) {
+    sockaddr_in addr{};
+    socklen_t len = sizeof(addr);
+    if (::getsockname(sock.get(), reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+        return 0;
+    }
+    return ntohs(addr.sin_port);
+}
+
+void test_udp_loopback_send_recv() {
+    multipath::SocketFd server;
+    multipath::SocketFd client;
+    CHECK(multipath::SocketFd::create_udp(server));
+    CHECK(multipath::SocketFd::create_udp(client));
+    CHECK(server.bind_ipv4("127.0.0.1", 0));  // port 0: kernel picks a free port
+    CHECK(client.bind_ipv4("127.0.0.1", 0));
+
+    const uint16_t server_port = bound_port(server);
+    const uint16_t client_port = bound_port(client);
+    CHECK(server_port != 0);
+    CHECK(client_port != 0);
+
+    // Short receive timeout so a missing datagram fails instead of hanging.
+    timeval tv{};
+    tv.tv_usec = 200 * 1000;
+    CHECK(::setsockopt(server.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0);
+    CHECK(::setsockopt(client.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0);
+
+    // client -> server
+    const uint8_t ping[] = {1, 2, 3, 4, 5};
+    CHECK(client.send_to("127.0.0.1", server_port, ping, sizeof(ping)) ==
+          static_cast<ssize_t>(sizeof(ping)));
+    uint8_t buf[64] = {};
+    CHECK(server.recv_from(buf, sizeof(buf)) == static_cast<ssize_t>(sizeof(ping)));
+    CHECK(std::memcmp(buf, ping, sizeof(ping)) == 0);
+
+    // server -> client
+    const uint8_t pong[] = {9, 8, 7};
+    CHECK(server.send_to("127.0.0.1", client_port, pong, sizeof(pong)) ==
+          static_cast<ssize_t>(sizeof(pong)));
+    uint8_t reply[64] = {};
+    CHECK(client.recv_from(reply, sizeof(reply)) == static_cast<ssize_t>(sizeof(pong)));
+    CHECK(std::memcmp(reply, pong, sizeof(pong)) == 0);
+
+    // Nothing pending: recv times out with EAGAIN/EWOULDBLOCK.
+    CHECK(client.recv_from(reply, sizeof(reply)) == -1);
+    CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+}
+
 }  // namespace
 
 int main() {
@@ -697,6 +754,9 @@ int main() {
 
     section("5. Robustness (run with -DMULTIPATH_SANITIZE=ON)");
     run("arbitrary and truncated buffers", test_sanitizer_arbitrary_and_truncated);
+
+    section("6. UDP loopback (P2.2)");
+    run("udp create / bind / sendto / recvfrom", test_udp_loopback_send_recv);
 
     std::printf("\n%d/%d checks passed\n", g_checks - g_failed, g_checks);
     return g_failed == 0 ? 0 : 1;
