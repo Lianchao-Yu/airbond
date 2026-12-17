@@ -17,7 +17,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <netinet/in.h>
-#include <poll.h>
 #include <string>
 #include <utility>
 #include <vector>
@@ -99,6 +98,34 @@ bool open_links(std::vector<Link> &links, uint16_t port) {
     return true;
 }
 
+// Read and clear a pending socket error (SO_ERROR) for diagnostics.
+int take_so_error(const SocketFd &sock) noexcept {
+    int err = 0;
+    socklen_t len = sizeof(err);
+    if (::getsockopt(sock.get(), SOL_SOCKET, SO_ERROR, &err, &len) != 0) {
+        return errno;
+    }
+    return err;
+}
+
+// A fatal epoll state (EPOLLERR / EPOLLHUP) leaves the fd permanently ready in
+// level-triggered mode, so remove and close it instead of spinning.
+void disable_link(multipath::EpollFd &epoll, Link &link, uint32_t events,
+                  const char *who) {
+    const int err = take_so_error(link.sock);
+    std::fprintf(stderr,
+                 "[%s] link=%s: epoll event 0x%x%s%s (SO_ERROR=%d: %s), disabling link\n",
+                 who, link.iface.c_str(), events,
+                 (events & EPOLLERR) ? " EPOLLERR" : "",
+                 (events & EPOLLHUP) ? " EPOLLHUP" : "",
+                 err, std::strerror(err));
+    if (!epoll.del(link.sock.get()) && errno != ENOENT) {
+        std::fprintf(stderr, "[%s] link=%s: epoll_ctl(DEL) failed: %s\n",
+                     who, link.iface.c_str(), std::strerror(errno));
+    }
+    link.sock.reset();
+}
+
 // Listen on all links and echo datagrams back to their sender.
 // Level-triggered epoll; sockets are non-blocking so each ready socket is
 // drained until EAGAIN.
@@ -125,26 +152,44 @@ int run_listen(std::vector<Link> &links, uint16_t port, int count) {
     constexpr int kMaxEvents = 16;
     epoll_event events[kMaxEvents];
     int echoed = 0;
+    std::size_t active_links = links.size();
 
     while (count <= 0 || echoed < count) {
+        if (active_links == 0) {
+            std::fprintf(stderr, "[listen] no active links left\n");
+            return 1;
+        }
+
         const int ready = epoll.wait(events, kMaxEvents, -1);
         if (ready < 0) {
+            if (errno == EINTR) continue;  // defensive: EpollFd::wait already retries
             std::perror("epoll_wait");
             return 1;
         }
 
-        for (int i = 0; i < ready; ++i) {
-            const uint32_t tag = events[i].data.u32;
-            if (tag >= links.size()) {
-                std::fprintf(stderr, "epoll_wait: bad tag %u\n", tag);
-                continue;
-            }
-            if (!(events[i].events & EPOLLIN)) {
-                std::fprintf(stderr, "link=%s: unexpected epoll event 0x%x\n",
-                             links[tag].iface.c_str(), events[i].events);
+        for (int e = 0; e < ready; ++e) {
+            const uint32_t ev = events[e].events;
+            const uint32_t tag = events[e].data.u32;
+            if (static_cast<std::size_t>(tag) >= links.size()) {
+                std::fprintf(stderr, "[listen] epoll_wait: bad tag %u\n", tag);
                 continue;
             }
             Link &link = links[tag];
+
+            // EPOLLERR / EPOLLHUP can be reported even if not registered.
+            if (ev & (EPOLLERR | EPOLLHUP)) {
+                if (link.sock.valid()) {
+                    disable_link(epoll, link, ev, "listen");
+                    --active_links;
+                }
+                continue;
+            }
+            if (!(ev & EPOLLIN)) {
+                std::fprintf(stderr, "[listen] link=%s: unexpected epoll event 0x%x\n",
+                             link.iface.c_str(), ev);
+                continue;
+            }
+            if (!link.sock.valid()) continue;
 
             // Non-blocking socket: drain every queued datagram on this link.
             for (;;) {
@@ -168,11 +213,18 @@ int run_listen(std::vector<Link> &links, uint16_t port, int count) {
                             from_ip, from_port, len);
 
                 // Echo back to the sender through the same pinned socket.
-                if (link.sock.send_to(from_ip, from_port, buf,
-                                      static_cast<std::size_t>(len)) != len) {
+                ssize_t sent;
+                do {
+                    sent = link.sock.send_to(from_ip, from_port, buf,
+                                             static_cast<std::size_t>(len));
+                } while (sent < 0 && errno == EINTR);
+                if (sent < 0) {
                     if (errno != EAGAIN && errno != EWOULDBLOCK) {
                         std::perror("send_to(echo)");
                     }
+                } else if (sent != len) {
+                    std::fprintf(stderr, "[listen] link=%s: short echo send %zd/%zd\n",
+                                 link.iface.c_str(), sent, len);
                 } else {
                     ++echoed;
                 }
@@ -187,37 +239,111 @@ int run_listen(std::vector<Link> &links, uint16_t port, int count) {
 int run_send(std::vector<Link> &links, uint16_t port, int count, int timeout_ms) {
     if (!open_links(links, 0)) return 1;
 
+    multipath::EpollFd epoll;
+    if (!epoll.create()) {
+        std::perror("epoll_create1");
+        return 1;
+    }
+
+    constexpr int kMaxEvents = 16;
+    epoll_event events[kMaxEvents];
     int failed = 0;
-    for (Link &link : links) {
+
+    for (std::size_t i = 0; i < links.size(); ++i) {
+        Link &link = links[i];
+
+        // Register only the link under test: each seq waits for its own echo.
+        if (!epoll.add(link.sock.get(), EPOLLIN, static_cast<uint32_t>(i))) {
+            std::perror("epoll_ctl(ADD)");
+            return 1;
+        }
         std::printf("[send] link=%s local=%s -> peer=%s:%u\n", link.iface.c_str(),
                     link.local_ip.c_str(), link.peer_ip.c_str(), port);
         int echoed = 0;
         double rtt_sum_ms = 0.0;
+        bool link_broken = false;
 
-        for (int seq = 0; seq < count; ++seq) {
+        for (int seq = 0; seq < count && !link_broken; ++seq) {
             const std::string payload = "PING " + link.iface + " " + std::to_string(seq);
             const auto start = Clock::now();
-            if (link.sock.send_to(link.peer_ip.c_str(), port,
-                                  reinterpret_cast<const uint8_t *>(payload.data()),
-                                  payload.size()) != static_cast<ssize_t>(payload.size())) {
+            ssize_t sent;
+            do {
+                sent = link.sock.send_to(link.peer_ip.c_str(), port,
+                                         reinterpret_cast<const uint8_t *>(payload.data()),
+                                         payload.size());
+            } while (sent < 0 && errno == EINTR);
+            if (sent < 0) {
                 std::perror("send_to");
+                continue;
+            }
+            if (sent != static_cast<ssize_t>(payload.size())) {
+                std::fprintf(stderr, "[send] link=%s: short send %zd/%zu\n",
+                             link.iface.c_str(), sent, payload.size());
                 continue;
             }
 
             // Wait for the echo with a timeout so a lost datagram does not hang.
-            pollfd p{link.sock.get(), POLLIN, 0};
-            if (::poll(&p, 1, timeout_ms) <= 0) continue;
+            const int ready = epoll.wait(events, kMaxEvents, timeout_ms);
+            if (ready < 0) {
+                if (errno == EINTR) continue;  // defensive: EpollFd::wait already retries
+                std::perror("epoll_wait");
+                return 1;
+            }
+            if (ready == 0) {
+                std::fprintf(stderr, "[timeout] link=%s seq=%d\n", link.iface.c_str(), seq);
+                continue;
+            }
 
-            uint8_t buf[2048];
-            sockaddr_in from{};
-            const ssize_t n = link.sock.recv_from(buf, sizeof(buf), &from);
-            if (n < 0) continue;
+            for (int e = 0; e < ready && !link_broken; ++e) {
+                const uint32_t ev = events[e].events;
+                const uint32_t tag = events[e].data.u32;
+                if (static_cast<std::size_t>(tag) >= links.size()) {
+                    std::fprintf(stderr, "[send] epoll_wait: bad tag %u\n", tag);
+                    continue;
+                }
+                if (tag != i) {
+                    std::fprintf(stderr, "[send] unexpected event from tag %u\n", tag);
+                    continue;
+                }
 
-            if (static_cast<std::size_t>(n) == payload.size() &&
-                std::memcmp(buf, payload.data(), payload.size()) == 0) {
-                ++echoed;
-                rtt_sum_ms +=
-                    std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                if (ev & (EPOLLERR | EPOLLHUP)) {
+                    disable_link(epoll, link, ev, "send");
+                    link_broken = true;
+                    break;
+                }
+                if (!(ev & EPOLLIN)) {
+                    std::fprintf(stderr, "[send] link=%s: unexpected epoll event 0x%x\n",
+                                 link.iface.c_str(), ev);
+                    continue;
+                }
+
+                uint8_t buf[2048];
+                sockaddr_in from{};
+                ssize_t n;
+                do {
+                    n = link.sock.recv_from(buf, sizeof(buf), &from);
+                } while (n < 0 && errno == EINTR);
+                if (n < 0) {
+                    if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                        std::perror("recv_from");
+                    }
+                    continue;
+                }
+
+                if (static_cast<std::size_t>(n) == payload.size() &&
+                    std::memcmp(buf, payload.data(), payload.size()) == 0) {
+                    ++echoed;
+                    rtt_sum_ms +=
+                        std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                    break;
+                }
+            }
+        }
+
+        if (!link_broken && link.sock.valid()) {
+            if (!epoll.del(link.sock.get()) && errno != ENOENT) {
+                std::fprintf(stderr, "[send] link=%s: epoll_ctl(DEL) failed: %s\n",
+                             link.iface.c_str(), std::strerror(errno));
             }
         }
 
@@ -227,6 +353,7 @@ int run_send(std::vector<Link> &links, uint16_t port, int count, int timeout_ms)
                     echoed > 0 ? rtt_sum_ms / echoed : 0.0);
         if (lost > 0) ++failed;
     }
+
     return failed == 0 ? 0 : 1;
 }
 
