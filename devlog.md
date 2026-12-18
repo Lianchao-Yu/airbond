@@ -2,8 +2,8 @@
 
 ## Status
 
-Phase: **P2 in progress** — P2.1–P2.3 done (Socket RAII, single-link UDP, dual-link SO_BINDTODEVICE); 426 checks pass.
-Last commit: `4f0323e feat: add SO_BINDTODEVICE and dual-link UDP echo test (P2.3)`
+Phase: **P2 in progress** — P2.1–P2.4 done (Socket RAII, single-link UDP, dual-link SO_BINDTODEVICE, non-blocking epoll loop); 426 checks pass.
+Last commit: `854b38b feat:pass dual rx/tx`
 
 ## 2026-12-12
 
@@ -52,6 +52,11 @@ Last commit: `4f0323e feat: add SO_BINDTODEVICE and dual-link UDP echo test (P2.
 | P2.1 Socket RAII | `SocketFd`: move-only, RAII close, `SOCK_CLOEXEC` |
 | P2.2 Single-link UDP | `create_udp` / `bind_ipv4` / `send_to` / `recv_from`; loopback test passes (426 checks) |
 | P2.3 Dual-link UDP | `bind_to_device()` (`SO_BINDTODEVICE`); `udp_link_test` + `win_udp_link.ps1`; Pi↔PC both links 5/5 echoed, verified by tcpdump on eth0/wlan0 |
+| P2.4 epoll RAII | `EpollFd`: `epoll_create1(EPOLL_CLOEXEC)`, `add` / `mod` / `del` / `wait`; move-only, auto-retry `EINTR` |
+| P2.4 Non-blocking I/O | `create_udp(..., nonblocking)` adds `SOCK_NONBLOCK`; level-triggered epoll echo loop drains socket until `EAGAIN` |
+| P2.4 Event handling | check `events[i].data.u32` tag + `EPOLLIN`; handle `EPOLLERR` / `EPOLLHUP`, read `SO_ERROR` and disable failed link; add/del current link in send |
+| P2.4 Tests | dual-link send/receive Pi↔PC passed; `udp_link_test` loopback echo 3/3; `ctest` 1/1, 426/426 checks |
+| Docs | `studynote/0.Intro select_poll_epoll.md` + `.drawio` + `.svg`; `How2Test.md` dual-link UDP test steps |
 
 ## Next
 
@@ -59,11 +64,11 @@ Last commit: `4f0323e feat: add SO_BINDTODEVICE and dual-link UDP echo test (P2.
 - ~~encode_packet()~~
 - ~~UDP socket integration~~
 
-- P2.1	UDP Socket 封装	RAII、文件描述符	2–3h
-- P2.2	单链路协议收发	bind、sendto、recvfrom	1–2h
-- P2.3	多物理链路绑定	SO_BINDTODEVICE、Routing	2–4h
+- ~~P2.1	UDP Socket 封装	RAII、文件描述符	2–3h~~
+- ~~P2.2	单链路协议收发	bind、sendto、recvfrom	1–2h~~
+- ~~P2.3	多物理链路绑定	SO_BINDTODEVICE、Routing	2–4h~~
 
-- P2.4	非阻塞事件循环	epoll、O_NONBLOCK	2–3h
+- ~~P2.4	非阻塞事件循环	epoll、O_NONBLOCK	2–3h~~
 - P2.5	链路探测	timerfd、RTT、EWMA	3–4h
 - P2.6	链路状态机	超时、故障检测、重连	2–3h
 - P2.7	批量 I/O 优化	recvmmsg、sendmmsg	2–3h

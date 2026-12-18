@@ -141,7 +141,9 @@ int run_listen(std::vector<Link> &links, uint16_t port, int count) {
     for (std::size_t i = 0; i < links.size(); ++i) {
         std::printf("[listen] link=%s local=%s:%u\n", links[i].iface.c_str(),
                     links[i].local_ip.c_str(), port);
+
         // data.u32 stores the index into `links`.
+        //tag is used to identify which. tag = index of link i
         if (!epoll.add(links[i].sock.get(), EPOLLIN, static_cast<uint32_t>(i))) {
             std::perror("epoll_ctl(ADD)");
             return 1;
@@ -169,12 +171,12 @@ int run_listen(std::vector<Link> &links, uint16_t port, int count) {
 
         for (int e = 0; e < ready; ++e) {
             const uint32_t ev = events[e].events;
-            const uint32_t tag = events[e].data.u32;
+            const uint32_t tag = events[e].data.u32; // tag = index of link i
             if (static_cast<std::size_t>(tag) >= links.size()) {
                 std::fprintf(stderr, "[listen] epoll_wait: bad tag %u\n", tag);
                 continue;
             }
-            Link &link = links[tag];
+            Link &link = links[tag]; //find the link corresponding to the tag
 
             // EPOLLERR / EPOLLHUP can be reported even if not registered.
             if (ev & (EPOLLERR | EPOLLHUP)) {

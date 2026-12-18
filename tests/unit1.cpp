@@ -750,6 +750,119 @@ void test_udp_bind_to_device() {
     CHECK(errno == EBADF);
 }
 
+// ================================================================ 7. Protocol over UDP
+
+// Encode a packet, send it through a real UDP socket (loopback), receive it,
+// and decode the received bytes back into a PacketView.
+void expect_udp_roundtrip(multipath::SocketFd& server, multipath::SocketFd& client,
+                          uint16_t server_port, PacketType type,
+                          const uint8_t* data, std::size_t data_size,
+                          uint8_t fec_count = 2) {
+    PacketSend sent = make_send(type, data, data_size, fec_count);
+    sent.common_header.type_seq =
+        0x10000000u + static_cast<uint32_t>(type);
+    sent.common_header.link_id =
+        static_cast<uint8_t>(static_cast<uint8_t>(type) % multipath::MAX_LINKS);
+
+    uint8_t tx[multipath::MAX_UDP_PAYLOAD] = {};
+    CHECK(multipath::packet_encode(sent, tx, sizeof(tx)));
+    const std::size_t total =
+        multipath::COMMON_HEADER_SIZE + sent.common_header.payload_length;
+
+    CHECK(client.send_to("127.0.0.1", server_port, tx, total) ==
+          static_cast<ssize_t>(total));
+
+    uint8_t rx[2048] = {};
+    sockaddr_in from{};
+    const ssize_t received = server.recv_from(rx, sizeof(rx), &from);
+    CHECK(received == static_cast<ssize_t>(total));
+    if (received != static_cast<ssize_t>(total)) return;
+
+    PacketView view;
+    CHECK(multipath::packet_decode(rx, static_cast<std::size_t>(received), view));
+
+    const CommonHeader& a = sent.common_header;
+    const CommonHeader& b = view.common_header;
+    CHECK(a.version == b.version);
+    CHECK(a.type == b.type);
+    CHECK(a.type_seq == b.type_seq);
+    CHECK(a.link_id == b.link_id);
+    CHECK(a.session_id == b.session_id);
+    CHECK(a.payload_length == b.payload_length);
+    CHECK(view.payload == rx + multipath::COMMON_HEADER_SIZE);
+
+    const std::size_t extra =
+        (type == PacketType::FEC) ? multipath::FEC_HEADER_SIZE : 0;
+    if (type == PacketType::FEC) {
+        CHECK(view.fec_header.has_value());
+        CHECK(view.fec_header->base_seq == sent.fec_header->base_seq);
+        CHECK(view.fec_header->packet_count == sent.fec_header->packet_count);
+        CHECK(view.fec_header->length_xor == sent.fec_header->length_xor);
+    } else {
+        CHECK(!view.fec_header.has_value());
+    }
+    if (data_size > 0) {
+        CHECK(std::memcmp(view.payload + extra, data, data_size) == 0);
+    }
+}
+
+void test_protocol_over_udp() {
+    multipath::SocketFd server;
+    multipath::SocketFd client;
+    CHECK(multipath::SocketFd::create_udp(server));
+    CHECK(multipath::SocketFd::create_udp(client));
+    CHECK(server.bind_ipv4("127.0.0.1", 0));
+    CHECK(client.bind_ipv4("127.0.0.1", 0));
+    const uint16_t server_port = bound_port(server);
+    CHECK(server_port != 0);
+
+    timeval tv{};
+    tv.tv_usec = 200 * 1000;
+    CHECK(::setsockopt(server.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0);
+
+    uint8_t payload[64] = {};
+    for (std::size_t i = 0; i < sizeof(payload); ++i) {
+        payload[i] = static_cast<uint8_t>(i);
+    }
+
+    expect_udp_roundtrip(server, client, server_port, PacketType::CTRL,
+                         payload, sizeof(payload));
+    expect_udp_roundtrip(server, client, server_port, PacketType::VIDEO,
+                         payload, sizeof(payload));
+    expect_udp_roundtrip(server, client, server_port, PacketType::FEC,
+                         payload, sizeof(payload), 1);
+    expect_udp_roundtrip(server, client, server_port, PacketType::FEC,
+                         payload, sizeof(payload), 4);
+    expect_udp_roundtrip(server, client, server_port, PacketType::PROBE,
+                         nullptr, 0);
+    expect_udp_roundtrip(server, client, server_port, PacketType::PROBE_ACK,
+                         nullptr, 0);
+
+    // Maximum-size datagrams (total UDP payload 1200 B) over loopback.
+    static uint8_t max_payload[multipath::MAX_UDP_PAYLOAD] = {};
+    for (std::size_t i = 0; i < sizeof(max_payload); ++i) {
+        max_payload[i] = static_cast<uint8_t>(i);
+    }
+    expect_udp_roundtrip(server, client, server_port, PacketType::CTRL,
+                         max_payload, multipath::MAX_CTRL_PAYLOAD);
+    expect_udp_roundtrip(server, client, server_port, PacketType::VIDEO,
+                         max_payload, multipath::MAX_VIDEO_PAYLOAD);
+    expect_udp_roundtrip(server, client, server_port, PacketType::FEC,
+                         max_payload, multipath::MAX_VIDEO_PAYLOAD, 4);
+
+    // Truncated/bad wire data received from UDP must be rejected.
+    const uint8_t short_packet[5] = {1, 1, 0, 0, 0};
+    CHECK(client.send_to("127.0.0.1", server_port, short_packet,
+                         sizeof(short_packet)) ==
+          static_cast<ssize_t>(sizeof(short_packet)));
+    uint8_t rx[64] = {};
+    const ssize_t received = server.recv_from(rx, sizeof(rx));
+    CHECK(received == static_cast<ssize_t>(sizeof(short_packet)));
+    PacketView view;
+    CHECK(!multipath::packet_decode(rx, static_cast<std::size_t>(
+                                             received > 0 ? received : 0), view));
+}
+
 }  // namespace
 
 int main() {
@@ -787,6 +900,9 @@ int main() {
     section("6. UDP loopback (P2.2)");
     run("udp create / bind / sendto / recvfrom", test_udp_loopback_send_recv);
     run("udp SO_BINDTODEVICE", test_udp_bind_to_device);
+
+    section("7. Protocol over UDP");
+    run("encode -> UDP send/recv -> decode", test_protocol_over_udp);
 
     std::printf("\n%d/%d checks passed\n", g_checks - g_failed, g_checks);
     return g_failed == 0 ? 0 : 1;
