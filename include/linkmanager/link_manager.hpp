@@ -162,17 +162,21 @@ private:
     // timerfd 到期入口：consume() 清到期计数，然后依次执行依赖定时器的任务
     // （当前只有 probe_once()，后续可在此追加状态机刷新/统计等）。
     void handle_timer_event() noexcept;
-    void handle_datagram(LinkSlot& slot, const uint8_t* data,
+    void handle_datagram(uint8_t link_id, LinkSlot& slot, const uint8_t* data,
                          std::size_t len) noexcept;
 
     // Probe protocol handlers.
-    void handle_probe(LinkSlot& slot, const PacketView& view) noexcept;
-    void handle_probe_ack(LinkSlot& slot, const PacketView& view) noexcept;
+    void handle_probe(uint8_t link_id, LinkSlot& slot,
+                      const PacketView& view) noexcept;
+    void handle_probe_ack(uint8_t link_id, LinkSlot& slot,
+                          const PacketView& view) noexcept;
     // Private helper used by probe_once(); not exposed to upper layers.
     bool send_probe(uint8_t link_id, LinkSlot& slot) noexcept;
-    bool send_probe_ack(LinkSlot& slot, const PacketView& probe) noexcept;
-    bool send_simple_packet(LinkSlot& slot, PacketType type,
-                            uint32_t type_seq) noexcept;
+    bool send_probe_ack(uint8_t link_id, LinkSlot& slot,
+                        const PacketView& probe) noexcept;
+    // Encode and send a zero-payload protocol packet (PROBE / PROBE_ACK).
+    bool send_simple_packet(LinkSlot& slot, uint8_t link_id, PacketType type,
+                            uint32_t type_seq, uint32_t session_id) noexcept;
 
     // Timer / metric updates.
     // 执行一轮探测：对每条已注册链路发送一个 PROBE，并清理已超时的
