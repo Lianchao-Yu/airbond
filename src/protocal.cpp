@@ -204,10 +204,22 @@ namespace multipath
         return true;
     }
 
-    // Encodes a complete MultiPath packet into a UDP payload.
-    // Includes the common header, optional FEC header,
-    // and actual application data.
-    // udp_buffer_size: writable capacity of the output buffer.
+/**
+ * Encodes a complete MultiPath packet into a UDP payload.
+ * Performs all validation internally.
+ *
+ * @param packet Input packet, read-only, not retained. fec_header must be set iff
+ *               type == PacketType::FEC; payload_length must equal data_size +
+ *               (is_fec ? FEC_HEADER_SIZE : 0); data must hold data_size bytes when > 0.
+ * 
+ * @param udp_buffer Output buffer, non-null, not overlapping packet.data. Byte 0 is
+ *                   the first byte of the common header. Contents undefined on failure.
+ * 
+ * @param udp_buffer_size Capacity of udp_buffer in bytes, at least
+ *                        COMMON_HEADER_SIZE + payload_length.
+ * 
+ * @return true on success; false if the buffer is null/too small or the packet is invalid.
+ */
     bool packet_encode(const PacketSend &packet,
                        uint8_t *udp_buffer, std::size_t udp_buffer_size) noexcept
     {
