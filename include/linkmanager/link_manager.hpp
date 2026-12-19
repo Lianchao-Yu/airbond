@@ -54,25 +54,45 @@ class LinkManager {
 public:
     // Event tag used for the timerfd in the epoll instance.
     static constexpr uint32_t kTimerTag = 0x80000000u;
-
-    LinkManager() noexcept = default;
-    ~LinkManager() noexcept = default;
-
+    LinkManager() noexcept;
+    ~LinkManager() noexcept;
     LinkManager(const LinkManager&) = delete;
     LinkManager& operator=(const LinkManager&) = delete;
-    LinkManager(LinkManager&&) noexcept = default;
-    LinkManager& operator=(LinkManager&&) noexcept = default;
+    LinkManager(LinkManager&& other) noexcept;
+    LinkManager& operator=(LinkManager&& other) noexcept;
 
-    // Create epoll/timerfd and arm the periodic probe timer.
+    // Create epoll/timerfd and register the timerfd (does NOT arm it).
     // session_id == 0 generates a new non-zero session id.
-    bool init(uint32_t session_id = 0,
-              const ProbeConfig& config = ProbeConfig{}) noexcept;
+    bool init(uint32_t session_id = 0) noexcept;
 
+    // Probe 构建在通用 timer 之上：先 configure_probe()，再显式启停探测。
+    //
+    // start_probe()：启动周期探测。
+    //   1. 校验 initialized_ 和 ProbeConfig；
+    //   2. 将 timerfd 设为 probe_interval_ns 周期触发，失败直接返回；
+    //   3. 立即调用 probe_once()，向每条已注册链路发送首轮 PROBE。
+    //   之后每次到期由 handle_timer_event() 直接调用 probe_once()。
+    // 返回 false 表示校验失败或 timerfd 设置失败（不会发出首轮 PROBE）。
+    //
+    // stop_probe()：停止周期探测（disarm timer 并清空各链路的 pending 探针）。
+    bool configure_probe(const ProbeConfig& config) noexcept;
+    bool start_probe() noexcept;
+    bool stop_probe() noexcept;
+
+    // Registration semantics:
+    // A Link ID is "registered" iff its LinkSlot is occupied by a Transport
+    // that was opened successfully and whose fd is registered in epoll_.
+    // This is a lifecycle property (the logical link exists in this manager),
+    // NOT a health state: a registered link may currently be Down/Degraded.
+    // add_link() transitions unregistered -> registered (failure leaves it
+    // unregistered); remove_link() transitions registered -> unregistered.
+    //
     // Open and register a transport under a stable Link ID (0 .. MAX_LINKS-1).
     // Takes ownership of transport; fails on invalid/duplicate Link ID.
     bool add_link(uint8_t link_id, std::unique_ptr<Transport> transport) noexcept;
 
-    // Remove a link: unregister its fd, close its transport, and clear state.
+    // Remove a link (unregister): remove its fd from epoll, close its transport,
+    // and clear the slot. After this has_link(link_id) is false.
     bool remove_link(uint8_t link_id) noexcept;
 
     // Event loop: runs until stop() is called or a fatal epoll error occurs.
@@ -85,7 +105,11 @@ public:
     void stop() noexcept { running_ = false; }
 
     uint32_t session_id() const noexcept { return session_id_; }
+
+    // Number of currently registered links.
     std::size_t link_count() const noexcept;
+
+    // True iff link_id is currently registered (not a health/state check).
     bool has_link(uint8_t link_id) const noexcept;
 
     // Snapshot the current status of a link.
@@ -113,6 +137,9 @@ private:
     };
 
     struct LinkSlot {
+        // Non-null iff this Link ID is registered (open + epoll registration
+        // succeeded); cleared by remove_link(). Do not use status.state to
+        // check existence: a registered link can be Down.
         std::unique_ptr<Transport> transport;
         LinkStatus status{};
         std::deque<PendingProbe> pending;
@@ -126,10 +153,14 @@ private:
     };
 
     bool valid_link_id(uint8_t link_id) const noexcept;
+    // True iff the slot owns a registered Transport (open + epoll registered).
+    // Independent of LinkStatus::state (health).
     bool is_registered(uint8_t link_id) const noexcept;
 
     // Reactor / event dispatch.
     void handle_link_event(uint8_t link_id, uint32_t events) noexcept;
+    // timerfd 到期入口：consume() 清到期计数，然后依次执行依赖定时器的任务
+    // （当前只有 probe_once()，后续可在此追加状态机刷新/统计等）。
     void handle_timer_event() noexcept;
     void handle_datagram(LinkSlot& slot, const uint8_t* data,
                          std::size_t len) noexcept;
@@ -137,13 +168,16 @@ private:
     // Probe protocol handlers.
     void handle_probe(LinkSlot& slot, const PacketView& view) noexcept;
     void handle_probe_ack(LinkSlot& slot, const PacketView& view) noexcept;
-    bool send_probe(LinkSlot& slot) noexcept;
+    // Private helper used by probe_once(); not exposed to upper layers.
+    bool send_probe(uint8_t link_id, LinkSlot& slot) noexcept;
     bool send_probe_ack(LinkSlot& slot, const PacketView& probe) noexcept;
     bool send_simple_packet(LinkSlot& slot, PacketType type,
                             uint32_t type_seq) noexcept;
 
     // Timer / metric updates.
-    void on_probe_timer() noexcept;
+    // 执行一轮探测：对每条已注册链路发送一个 PROBE，并清理已超时的
+    // pending 探针。被 start_probe()（首轮）和 handle_timer_event()（后续周期）调用。
+    void probe_once() noexcept;
     void expire_pending_probes(LinkSlot& slot, TimePoint now) noexcept;
     void update_rtt(LinkSlot& slot, double rtt_ms) noexcept;
     void update_loss_rate(LinkSlot& slot) noexcept;
