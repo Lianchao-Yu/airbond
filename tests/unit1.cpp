@@ -11,7 +11,7 @@
 // test, and main() returns non-zero if anything failed (so ctest sees it).
 
 #include "protocal.hpp"
-#include "socket.hpp"
+#include "transport/socket.hpp"
 
 #include <arpa/inet.h>
 #include <array>

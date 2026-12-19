@@ -8,7 +8,7 @@
 //   udp_link_test send   --port P --links eth0=LOCAL_IP,... --peers eth0=PEER_IP,...
 //                        [--count N] [--timeout-ms T]
 
-#include "socket.hpp"
+#include "transport/socket.hpp"
 #include "Epoll.hpp"
 #include <arpa/inet.h>
 #include <cerrno>
