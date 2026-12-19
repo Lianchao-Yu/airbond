@@ -10,8 +10,8 @@
 // Framework-free: a failing CHECK prints its line, run() prints one line per
 // test, and main() returns non-zero if anything failed (so ctest sees it).
 
-#include "protocal.hpp"
-#include "transport/socket.hpp"
+#include "protocal/protocal.hpp"
+#include "transport/udp_transport.hpp"
 
 #include <arpa/inet.h>
 #include <array>
@@ -673,7 +673,7 @@ void test_sanitizer_arbitrary_and_truncated() {
 // ================================================================ 6. UDP loopback (P2.2)
 
 // Port the kernel assigned to a socket bound with port 0.
-uint16_t bound_port(const multipath::SocketFd& sock) {
+uint16_t bound_port(const multipath::UdpTransport& sock) {
     sockaddr_in addr{};
     socklen_t len = sizeof(addr);
     if (::getsockname(sock.get(), reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
@@ -683,10 +683,10 @@ uint16_t bound_port(const multipath::SocketFd& sock) {
 }
 
 void test_udp_loopback_send_recv() {
-    multipath::SocketFd server;
-    multipath::SocketFd client;
-    CHECK(multipath::SocketFd::create_udp(server));
-    CHECK(multipath::SocketFd::create_udp(client));
+    multipath::UdpTransport server;
+    multipath::UdpTransport client;
+    CHECK(multipath::UdpTransport::create_udp(server));
+    CHECK(multipath::UdpTransport::create_udp(client));
     CHECK(server.bind_ipv4("127.0.0.1", 0));  // port 0: kernel picks a free port
     CHECK(client.bind_ipv4("127.0.0.1", 0));
 
@@ -730,14 +730,14 @@ void test_udp_loopback_send_recv() {
 
 void test_udp_bind_to_device() {
     // Pinning to "lo" (SO_BINDTODEVICE) must still allow loopback traffic.
-    multipath::SocketFd sock;
-    CHECK(multipath::SocketFd::create_udp(sock));
+    multipath::UdpTransport sock;
+    CHECK(multipath::UdpTransport::create_udp(sock));
     CHECK(sock.bind_to_device("lo"));
     CHECK(sock.bind_ipv4("127.0.0.1", 0));
 
     // Unknown interface -> ENODEV; empty/null name -> EINVAL; invalid fd -> EBADF.
-    multipath::SocketFd other;
-    CHECK(multipath::SocketFd::create_udp(other));
+    multipath::UdpTransport other;
+    CHECK(multipath::UdpTransport::create_udp(other));
     CHECK(!other.bind_to_device("no_such_if0"));
     CHECK(errno == ENODEV);
     CHECK(!other.bind_to_device(""));
@@ -745,7 +745,7 @@ void test_udp_bind_to_device() {
     CHECK(!other.bind_to_device(nullptr));
     CHECK(errno == EINVAL);
 
-    multipath::SocketFd closed;
+    multipath::UdpTransport closed;
     CHECK(!closed.bind_to_device("lo"));
     CHECK(errno == EBADF);
 }
@@ -754,7 +754,7 @@ void test_udp_bind_to_device() {
 
 // Encode a packet, send it through a real UDP socket (loopback), receive it,
 // and decode the received bytes back into a PacketView.
-void expect_udp_roundtrip(multipath::SocketFd& server, multipath::SocketFd& client,
+void expect_udp_roundtrip(multipath::UdpTransport& server, multipath::UdpTransport& client,
                           uint16_t server_port, PacketType type,
                           const uint8_t* data, std::size_t data_size,
                           uint8_t fec_count = 2) {
@@ -807,10 +807,10 @@ void expect_udp_roundtrip(multipath::SocketFd& server, multipath::SocketFd& clie
 }
 
 void test_protocol_over_udp() {
-    multipath::SocketFd server;
-    multipath::SocketFd client;
-    CHECK(multipath::SocketFd::create_udp(server));
-    CHECK(multipath::SocketFd::create_udp(client));
+    multipath::UdpTransport server;
+    multipath::UdpTransport client;
+    CHECK(multipath::UdpTransport::create_udp(server));
+    CHECK(multipath::UdpTransport::create_udp(client));
     CHECK(server.bind_ipv4("127.0.0.1", 0));
     CHECK(client.bind_ipv4("127.0.0.1", 0));
     const uint16_t server_port = bound_port(server);

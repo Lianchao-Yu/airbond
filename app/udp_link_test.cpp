@@ -8,8 +8,8 @@
 //   udp_link_test send   --port P --links eth0=LOCAL_IP,... --peers eth0=PEER_IP,...
 //                        [--count N] [--timeout-ms T]
 
-#include "transport/socket.hpp"
-#include "Epoll.hpp"
+#include "transport/udp_transport.hpp"
+#include "linkmanager/epoll.hpp"
 #include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
@@ -23,14 +23,14 @@
 
 namespace {
 
-using multipath::SocketFd;
+using multipath::UdpTransport;
 using Clock = std::chrono::steady_clock;
 
 struct Link {
     std::string iface;
     std::string local_ip;
     std::string peer_ip;
-    SocketFd sock;
+    UdpTransport sock;
 };
 
 // Parse "eth0=10.77.0.1,wlan0=10.83.222.164" into links.
@@ -87,7 +87,7 @@ bool assign_peers(const std::string &spec, std::vector<Link> &links) {
 // Create + pin to device + bind local address for every link. Port 0 = kernel picks.
 bool open_links(std::vector<Link> &links, uint16_t port) {
     for (Link &link : links) {
-        if (!SocketFd::create_udp(link.sock, true) ||
+        if (!UdpTransport::create_udp(link.sock, true) ||
             !link.sock.bind_to_device(link.iface.c_str()) ||
             !link.sock.bind_ipv4(link.local_ip.c_str(), port)) {
             std::fprintf(stderr, "link %s: bind_to_device/bind %s failed: %s\n",
@@ -99,7 +99,7 @@ bool open_links(std::vector<Link> &links, uint16_t port) {
 }
 
 // Read and clear a pending socket error (SO_ERROR) for diagnostics.
-int take_so_error(const SocketFd &sock) noexcept {
+int take_so_error(const UdpTransport &sock) noexcept {
     int err = 0;
     socklen_t len = sizeof(err);
     if (::getsockopt(sock.get(), SOL_SOCKET, SO_ERROR, &err, &len) != 0) {
