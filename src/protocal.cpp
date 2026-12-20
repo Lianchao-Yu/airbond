@@ -150,7 +150,7 @@ namespace multipath
                 return false;
             break;
         case PacketType::PROBE_ACK:
-            if (header.payload_length != 0)
+            if (header.payload_length != sizeof(uint32_t))
                 return false;
             break;
         default:
@@ -205,7 +205,7 @@ namespace multipath
     }
 
 /**
- * Encodes a complete MultiPath packet into a UDP payload.
+ * Encodes a complete MultiPath packet into a UDP payload. 
  * Performs all validation internally.
  *
  * @param packet Input packet, read-only, not retained. fec_header must be set iff
@@ -217,7 +217,7 @@ namespace multipath
  * 
  * @param udp_buffer_size Capacity of udp_buffer in bytes, at least
  *                        COMMON_HEADER_SIZE + payload_length.
- * 
+ * @note Encode funtion will not process big/small endian for the payload, you need to convert it to an appropriate format.
  * @return true on success; false if the buffer is null/too small or the packet is invalid.
  */
     bool packet_encode(const PacketSend &packet,
