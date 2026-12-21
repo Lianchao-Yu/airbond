@@ -39,6 +39,9 @@ namespace multipath
         : cfg_(cfg), session_id_(session_id)
     {
 
+        if (session_id_ == 0)
+            session_id_ = generate_sessionid();
+
         // 1. Create a non-blocking timerfd for periodic probe events.
         TimerFd timer;
         if (!timer.create(true))
@@ -182,7 +185,7 @@ namespace multipath
         {
             if (links_[i].transport == nullptr)
                 continue;
-            if (!send_probe_once(uint8_t(i), links_[i].next_probe_seq++, session_id_))
+            if (!send_probe_once(uint8_t(i), links_[i].next_probe_seq, session_id_))
             {
                 const int err = errno;
                 std::cerr << "fail to send probe in link " << i
@@ -218,6 +221,7 @@ namespace multipath
             if (slot.transport == nullptr)
                 continue;
             // 2. 清理超时的 pending probe（计入丢包 / 更新链路状态）
+            bool had_timeout = false;
             while (!slot.pending.empty() &&
                    (now - slot.pending.front().sent_at) >= timeout)
             {
@@ -225,11 +229,13 @@ namespace multipath
                 slot.status.probes_lost++;
                 slot.status.consecutive_timeouts++; // 连续超时次数
                 loss_window_update(i, true);        // 更新丢包滑动窗口
-                update_link_state(i);               //更新每个链路的工作状态
+                had_timeout = true;
             }
+            if (had_timeout)
+                update_link_state(i); // 更新该链路的工作状态
 
             // 3. 发送新一轮 probe
-            if (!send_probe_once(static_cast<uint8_t>(i), slot.next_probe_seq++, session_id_))
+            if (!send_probe_once(static_cast<uint8_t>(i), slot.next_probe_seq, session_id_))
             {
                 const int err = errno;
                 std::cerr << "fail to send probe on link " << i
@@ -310,6 +316,8 @@ namespace multipath
 
     bool LinkManager::handle_probe_ack(uint8_t link_id, const PacketView &packet)
     {
+        if (link_id >= links_.size())
+            return false;
         if (packet.payload == nullptr || packet.common_header.payload_length != PROBE_ACK_PAYLOAD_SIZE)
             return true;
 
@@ -367,6 +375,7 @@ namespace multipath
         if (links_[link_id].status.acks_received == 0)
         {
             links_[link_id].status.rtt_ms = sample_rtt;
+            links_[link_id].status.jitter_ms = 0.0;
         }
         else
         {
@@ -445,10 +454,9 @@ namespace multipath
             return; // Invalid link_id or unoccupied slot, ignore the event.
         }
 
-        // 2. Read data from the transport into a buffer.
+        // 2. Read data from the transport into a buffer until EAGAIN.
         uint8_t buffer[MAX_UDP_PAYLOAD];
-        constexpr int MAX_PACKET_PROCESS = 32; // Processing a certain number of packets per call, prevent blocked in the loop
-        for (int i = 0; i < MAX_PACKET_PROCESS; i++)
+        for (;;)
         {
             ssize_t bytes_received = links_[link_id].transport->recv(buffer, sizeof(buffer));
             if (bytes_received < 0)
@@ -466,7 +474,7 @@ namespace multipath
                 return;
             }
             if (bytes_received == 0)
-                return;
+                continue;
 
             // 3. Decode the received packet and validate it.
             PacketView packet_view{};
@@ -513,6 +521,7 @@ namespace multipath
         // 4. Record pending probe for RTT calculation and timeout tracking.
         link.pending.push_back(PendingProbe{seq, now});
         link.status.probes_sent++;
+        link.next_probe_seq = seq + 1;
         return true;
     }
 

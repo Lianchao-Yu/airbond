@@ -17,10 +17,10 @@ enum class LinkState { Down = 0, Degraded = 1, Active = 2 };
 struct ProbeConfig {
     uint64_t probe_interval_ns = 100'000'000ULL;
     uint64_t probe_timeout_ns = 300'000'000ULL;
-    double EWMA_alpha_rtt = 0.125;  //used for updating the jitter
-    double EWMA_beta_diff = 0.25;   //used for updating the rtt
-    uint32_t degraded_threshold = 3; // consecutive timeouts > 3 -> Degraded (avoids jitter)
-    uint32_t down_threshold = 5;     // consecutive timeouts > 5 -> Down
+    double EWMA_alpha_rtt = 0.125;  // smoothing factor for RTT
+    double EWMA_beta_diff = 0.25;   // smoothing factor for jitter
+    uint32_t degraded_threshold = 3; // consecutive timeouts >= 3 -> Degraded
+    uint32_t down_threshold = 5;     // consecutive timeouts >= 5 -> Down
 };
 
 /**
