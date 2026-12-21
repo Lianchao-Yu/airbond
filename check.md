@@ -1,81 +1,117 @@
-# LinkManager 上线前自查结果
+# LinkManager 进度测试报告
 
 日期：2026-12-21  
-验证环境：Debian 13 / GCC 14.2 / C++17 / `-Werror` 开启
+代码基线：当前工作区（d966c20 + 未提交 `check.md` / `include/linkmanager/link_manager.hpp`）  
+测试方式：临时测试程序直接调用 `recv_packet()` / `on_timer()`（单元）+ 真实 UDP loopback / 子进程（集成）
 
 ## 总体结果
 
-- 构建：`cmake --build build` 通过（无警告）
-- 单元测试：`575/575 checks passed`
-- `ctest`：`1/1 Passed`
-- 5 项最小自测：**全部通过**
-- 自查过程中顺手修复了 7 处细节问题（见文末“本次修正”）
+- 项目自带单测：`575/575 checks passed`，`ctest` 1/1 Passed
+- 单元测试（本次清单）：**4 项失败**，其余通过（见下）
+- Linux 联调实测：**5 项全部通过**（另有可选的 `tc netem` 观察）
+- 当前主要缺口：入向 PROBE 的 `stale_probes` / `peer_probe_seq` 跟踪未实现；`ProbeConfig` 未校验 EWMA 范围
 
 ---
 
-## 1. handle_probe_ack 与 update_status
+## 1. 单元测试（直接调 `recv_packet()` / `on_timer()`，无真实网络）
 
-| 检查项 | 结果 | 说明 |
-|---|---|---|
-| `link_id` 越界保护 | ✅ | 调用方 `recv_packet()` 已检查 `link_id >= links_.size()` 和 `transport != nullptr`；`handle_probe_ack()` 入口也增加了同样的越界保护 |
-| `acks_received` 只加一次 | ✅ | `update_status()` 内不修改 `acks_received`；仅在 `handle_probe_ack()` 匹配成功后自增一次 |
-| 首包初始化顺序 | ✅ | `update_status()` 通过 `acks_received == 0` 判断首包（在自增之前调用），直接赋值 `rtt_ms = sample_rtt`，并显式置 `jitter_ms = 0.0` |
-| EWMA 系数方向 | ✅ | RTT 使用 `EWMA_alpha_rtt`（0.125），Jitter 使用 `EWMA_beta_diff`（0.25）；已修正 `ProbeConfig` 中写反的注释 |
-| RTT 精度 | ✅ | 使用 `std::chrono::duration<double, std::milli>(now - sent_at).count()`，保留亚毫秒精度 |
-| 字节序一致 | ✅ | `read_uint32()` 为大端转主机序；发 PROBE_ACK 时用 `write_uint32()` 按大端写 `echo_sessionid`，实测回环 ACK 匹配成功 |
+### 1.1 基础接口契约
 
-## 2. on_timer（发包与超时清理）
+- [x] `session_id = 0` 自动生成非零 ID
+- [x] `add_link` 对空指针、`link_id >= MAX_LINKS`、重复 `link_id` 返回 `false`
+- [x] `get_link_status` 对越界/未注册槽位返回 `false`，`errno = EINVAL`，且不修改 `out`
+- [x] 非法 `ProbeConfig`（`probe_interval_ns = 0`）打印错误并 `std::exit(EXIT_FAILURE)`
+- [ ] **FAIL**：`EWMA_alpha_rtt = 0.0` 未被构造函数拒绝（当前只校验 interval/timeout，未校验 EWMA 系数范围；`EWMA_beta_diff` 同理）
 
-| 检查项 | 结果 | 说明 |
-|---|---|---|
-| timerfd 读取清零 | ✅ | `on_timer()` 先调用 `timer_.consume()` 读取 8 字节到期计数；返回 0 时直接返回 |
-| 发送失败不入账 | ✅ | `send_probe_once()` 只有 `send_packet()` 成功后才 `pending.push_back()` 和 `probes_sent++`；`next_probe_seq` 也改为发送成功后才递增 |
-| 超时清理顺序 | ✅ | `while (!pending.empty() && now - front().sent_at >= timeout)` 循环弹出；每次弹出后执行 `probes_lost++`、`consecutive_timeouts++`、`loss_window_update(id, true)`；本轮有超时结束时只调用一次 `update_link_state(id)` |
-| 时间类型统一 | ✅ | `PendingProbe::sent_at`、`now` 全部使用 `Clock = std::chrono::steady_clock`，未使用 `system_clock` |
-| 空槽位跳过 | ✅ | `on_timer()` 和 `run()` 均跳过未注册的链路槽位，避免空跑报错日志 |
+### 1.2 探测闭环与账本对账
 
-## 3. 状态机与配置项
+- [x] 发送 PROBE → 收到 PROBE_ACK 后满足 `probes_sent == acks_received + probes_lost + pending.size()`
+- [x] 超时清理后同样满足上述账本等式
+- [x] 底层 `send()` 失败时不入 `pending`、不递增 `probes_sent`、不推进 `next_probe_seq`
+- [x] 收到入向 PROBE 时回包 `type_seq` 原样回显、`session_id` 为本端、payload 回显对端 session_id、不推进本端 `next_probe_seq`
 
-| 检查项 | 结果 | 说明 |
-|---|---|---|
-| 阈值比较符号对齐 | ✅ | 代码使用 `>= degraded_threshold`（3）和 `>= down_threshold`（5）；已将 `ProbeConfig` 注释统一改为 `>=` |
-| 初始状态 | ✅ | `LinkStatus::state` 默认 `LinkState::Down`；对端重启后重建的 `LinkStatus` 也为 `Down`，收到有效 ACK 后才转为 `Active` |
-| 去除重复状态更新 | ✅ | `update_link_state()` 仅在 `handle_probe_ack()` 末尾调用一次；`recv_packet()` 直接返回结果，无重复调用 |
-| session_id 非零 | ✅ | 构造函数对 `session_id == 0` 调用 `generate_sessionid()`；`getrandom` 失败或结果为 0 时回退为 `1`。实测 `LinkManager(0)` 生成 `0xca4debb2` |
+### 1.3 RTT / Jitter 精度与平滑
 
-## 4. recv 与 PROBE 回复闭环
+- [x] 首包 `rtt_ms = sample_rtt` 且 `< 1 ms` 延迟保留为非 0 小数值；`jitter_ms = 0.0`
+- [x] 后续包 RTT 按 `EWMA_alpha_rtt = 0.125` 更新（实测 10 ms → 12.500 ms）
+- [x] 后续包 Jitter 按 `EWMA_beta_diff = 0.25` 更新（实测 0 ms → 5.000 ms）
 
-| 检查项 | 结果 | 说明 |
-|---|---|---|
-| 非阻塞读排空 | ✅ | `on_readable()` 改为 `for (;;)`，只有 `EAGAIN/EWOULDBLOCK`（或硬错误）才退出；解码失败 `continue`；零长度数据报也 `continue` 继续读下一包 |
-| PROBE_ACK 回填字段 | ✅ | 收到 PROBE 后：包头 `session_id = session_id_`（本端），payload 大端写入对端发来的 `session_id`，包头 `type_seq` 原样复制，`link_id` 使用接收链路，未递增本端 `next_probe_seq` |
-| PROBE_ACK 不转发上层 | ✅ | `recv_packet()` 中 `PROBE/PROBE_ACK` 分支直接处理，不进入 `on_packet_` 回调 |
+### 1.4 滑动丢包窗口（P2.6）
+
+- [x] `kMaxLossWindow = 20` 预热期分母使用当前样本数，不触发空队列 `pop_front`
+- [x] 满 20 条后第 21 条挤出最旧样本（20 条丢包 → `1.0`；补 1 条 ACK → `0.95`）
+- [x] 连续 20 条 ACK 后 `packet_loss_rate = 0.0`，全程落在 `[0.0, 1.0]`
+
+### 1.5 异常、重复与迟到报文
+
+- [x] `payload == nullptr` 或 `payload_length` 不符时安全丢弃
+- [x] `echo_sessionid != session_id_` 或对端 `session_id == 0` 时丢弃，指标不变
+- [x] 未匹配 pending 的 PROBE_ACK 只 `duplicate_acks++`，不污染 `rtt_ms` / `loss_window` / `packet_loss_rate`
+- [ ] **FAIL**：旧/重复入向 PROBE 未计入 `stale_probes`（发送 seq=10、10、9 后实测 `stale_probes = 0`，期望 2）
+
+### 1.6 序号回绕
+
+- [ ] **FAIL**：入向 PROBE `UINT32_MAX` → `0` → `UINT32_MAX-1` 的新旧判定未实现（`peer_probe_seq` 始终为 0，`stale_probes = 0`）
+- [x] PROBE_ACK 匹配 `type_seq = UINT32_MAX` 正常
+- [x] `next_probe_seq` 从 `UINT32_MAX` 发送后回绕到 0
+
+### 1.7 对端重启重置
+
+- [x] `has_peer == true` 时收到新非零 session_id：旧 pending 清空、`probes_sent == 1`、`acks_received == 1`、`consecutive_timeouts == 0`、`loss_window` 清空且 `packet_loss_rate == 0.0`、状态回 `Active`
+
+### 1.8 状态机与 `has_peer` 边界（P2.6）
+
+- [x] 尚未收到有效 PROBE_ACK 时连续超时（2 次、3 次）保持 `Down`，不误跳 `Degraded`
+- [x] 只收到对端 PROBE、未收到本端 PROBE_ACK 时 `has_peer == false`
+- [x] 建联后按 `>=` 口径验证：2 -> `Active`，3 -> `Degraded`，4 -> `Degraded`，5 -> `Down`
+- [x] 收到有效 PROBE_ACK 后 `consecutive_timeouts` 清零并回 `Active`
 
 ---
 
-## 5 个最小自测结果
+## 2. Linux 联调实测（epoll / timerfd / 真实 UDP）
 
-| # | 场景 | 结果 | 实测输出 / 结论 |
-|---|---|---|---|
-| 1 | 无对端空跑 | ✅ | `probes_sent == probes_lost + pending.size()` 全程成立；前 2 次超时保持 `Down`；最终 `lost=6` 仍为 `Down`；`LinkManager(0)` 生成非 0 session |
-| 2 | 正常建联 | ✅ | 第 1 个 ACK 后 `state=Active(2)`，`sent=1, acks=1, lost=0, rtt=0.0912ms, jitter=0.0000ms, loss=0.000` |
-| 3 | 中途断网再恢复 | ✅ | 第 3 次超时切 `Degraded`，第 5 次超时切 `Down`；恢复收到 ACK 后 `state=Active`、`consecutive_timeouts=0`、`acks` 由 1 增至 4 |
-| 4 | 对端重启 | ✅ | 新 session 为 `0x0000bbbb`；旧 pending 清空，`sent=1, acks=1, loss=0.000, pending=0, state=Active` |
-| 5 | 重复 / 迟到 ACK | ✅ | 重放同一个 PROBE_ACK 后 `duplicate_acks=1`，`acks_received`、`rtt_ms`、`packet_loss_rate`、`loss_window` 均未被污染 |
+### I1. 无对端空跑与 EPOLLERR
+
+- [x] 只起本端，向本机未监听 UDP 端口持续发包：`run()` 正常，socket/transport 未被关闭或销毁
+- [x] 1.2 s 实测：`sent=13 lost=9 pending=4`，账本 `sent == acks + lost + pending` 成立
+- 观察：未连接的 UDP `sendto` 到关闭的本机端口未产生可见的 `EPOLLERR` 事件（Linux 对未 connect UDP 默认不报 ICMP Port Unreachable），但 socket 保持有效、探测与超时累计正常
+
+### I2. timerfd 排空与 stop() 退出
+
+- [x] `probe_interval_ns = 100 ms`、`probe_timeout_ns = 300 ms` 空跑 1.25 s：`wall=1300.1ms`，`sent=14`（期望约 14.0），超时累计 `lost=10`
+- [x] CPU 时间 `0.79 ms`（CPU ratio `0.001`），无 timerfd 漏读导致的空转
+- [x] `stop()` 调用后 `50.0 ms` 内退出（一个 timer tick 内），`run()` 返回 0
+
+### I3. 业务包透传与回调隔离
+
+- [x] 双端 UDP 互通后状态 `Active`，RTT 合理（< 100 ms）
+- [x] 发送 CTRL / VIDEO / FEC 各触发一次回调（`ctrl=1 video=1 fec=1 other=0`），payload 字节正确
+- [x] PROBE / PROBE_ACK 不进入业务回调
+
+### I4. 断链 → 降级 → 断开 → 恢复（UDP 回环模拟）
+
+- [x] 建立 Active 后暂停对端收包：状态依次 `Active → Degraded`（3 次超时）`→ Down`（5 次超时）
+- [x] 恢复对端收包后状态回 `Active`，`consecutive_timeouts = 0`，`acks` 从 1 增至 4
+- 注：使用 UDP loopback 模拟对端中断，未执行真实 eth0/wlan0 拔线或 iptables 丢包
+
+### I5. 强杀并重启对端进程
+
+- [x] 用 `fork/exec` 启动对端进程（session `0xAAAA`）建立 Active 后用 `SIGKILL` 强杀
+- [x] 启动新对端进程（session `0xBBBB`）同端口重连：`peer_session_id = 0xBBBB`，`probes_sent = 1`，`acks_received = 1`，`loss = 0.0`，`pending = 0`，`state = Active`
+- [x] 无幽灵 pending，不卡死
+
+### I6. 弱网基线观察（可选）
+
+- 在 `lo` 上执行 `tc qdisc replace dev lo root netem loss 20% delay 10ms 2ms`，双端运行 2.5 s 后已清理 qdisc
+- 实测：`sent=51 acks=32 lost=16 loss=0.450 rtt=19.46ms jitter=1.43ms state=2 (Active)`
+- 观察：双向 20% 丢包下 RTT 约 20 ms（符合双向 10 ms 延迟），jitter/loss 有明显变化；但在 45% 丢包下状态仍为 Active，说明 `update_link_state()` 目前只依据 `consecutive_timeouts`，尚未纳入丢包率/RTT 判定与恢复滞后
 
 ---
 
-## 本次修正（自查中发现）
+## 其他发现
 
-1. `ProbeConfig` 中 RTT/Jitter 的 EWMA 系数注释写反，已更正；超时阈值注释统一为 `>=`。
-2. 构造函数补齐 `session_id == 0` 时调用 `generate_sessionid()` 的防 0 逻辑。
-3. `update_status()` 首包初始化显式设置 `jitter_ms = 0.0`。
-4. `handle_probe_ack()` 入口增加 `link_id >= links_.size()` 防护。
-5. `on_timer()` 超时循环内重复调用 `update_link_state()`，改为本轮超时结束后只调用一次。
-6. `on_readable()` 去掉 32 包上限，零长度数据报改为 `continue`，保证持续排空到 `EAGAIN`。
-7. `send_probe_once()` 发送失败时不入 pending、不增加 `probes_sent`；`next_probe_seq` 改为发送成功后才递增。
-
-## 备注
-
-- 接收端若未配置 peer 地址，其自身定时器到期时 `Transport::send()` 可能返回 `EDESTADDRREQ` 并打印发送失败日志；不影响收包/回 ACK 功能，但正式运行时应按链路角色配置 peer 或只在发送端启动探针。
-- 恢复后 `packet_loss_rate` 仍按 20 项滑动窗口统计历史丢包，不会因为收到一个 ACK 立即归零；只有 `consecutive_timeouts` 会立即清零并回到 `Active`。
+1. **实现缺口**：`handle_probe_packet()` 只回复 PROBE_ACK，没有按 `(Session ID, peer_probe_seq)` 跟踪入向 PROBE，因此 `stale_probes` 永远为 0、`peer_probe_seq` 永远为 0；序号回绕判定和旧/重复 PROBE 统计尚未实现。
+2. **实现缺口**：构造函数只校验 `probe_interval_ns` / `probe_timeout_ns`，未校验 `EWMA_alpha_rtt` / `EWMA_beta_diff` 是否在 `(0, 1]`。
+3. **日志噪声**：接收端未配置 peer 时其自身定时器到期会尝试发 PROBE，打印 `Destination address required`；不影响收包/回 ACK。
+4. **状态机增强**：`update_link_state()` 仅使用 `has_peer` 与 `consecutive_timeouts`，高丢包（45%）仍保持 Active；如需弱网降级，应补充丢包率/RTT 判定及恢复迟滞。
+5. **测试文件**：本次测试程序位于 `/tmp/opencode/progress_unit.cpp`、`/tmp/opencode/progress_integration.cpp`、`/tmp/opencode/netem_obs.cpp`（临时验证，未加入仓库）。

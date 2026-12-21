@@ -110,4 +110,13 @@ Last commit: `33d6c8a fix(P2.5): harden probe timeout, ack and link state handli
 - P2.7	批量 I/O 优化	recvmmsg、sendmmsg	2–3h
 - P2.8	集成与故障测试	tc netem、Wireshark	2–4h
 
+TODO:
+补 EWMA 校验：在构造函数里加上 EWMA_alpha_rtt、EWMA_beta_diff 的 (0, 1] 范围检查（用取反判断顺便挡住 NaN）。
 
+处理 stale_probes / peer_probe_seq：二选一——在 handle_probe_packet() 里补齐入向序号回绕判定（用独立字段记录，别覆盖 handle_probe_ack() 依赖的 peer_session_id），或者干脆删掉这两个字段。
+
+精简注释并收尾提交：按前面的指令精简未提交的 link_manager.hpp 注释，把 /tmp/opencode/ 里有价值的单测（回绕、重启、状态边界等）并进仓库 ctest，再清理临时文件并提交代码（check.md 按需保留或删除）。
+
+弱网状态机增强（可延后）：接视频调度时，再给 update_link_state() 补上 packet_loss_rate / rtt_ms 判定和恢复迟滞（实测 45% 丢包下目前仍保持 Active）。
+
+实机测试与小杂项（可延后）：后续补一次真实 eth0/wlan0 拔线或 iptables 丢包测试；有空再顺手处理未配 peer 时的 Destination address required 日志噪声，若后续 UDP 改用 connect() 模式再核查 EPOLLERR（SO_ERROR）清理。
