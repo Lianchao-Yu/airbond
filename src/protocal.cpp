@@ -150,7 +150,7 @@ namespace multipath
                 return false;
             break;
         case PacketType::PROBE_ACK:
-            if (header.payload_length != sizeof(uint32_t))
+            if (header.payload_length != PROBE_ACK_PAYLOAD_SIZE)
                 return false;
             break;
         default:

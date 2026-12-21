@@ -13,6 +13,7 @@ namespace multipath
     constexpr std::size_t MAX_UDP_PAYLOAD = 1200;
     constexpr std::size_t COMMON_HEADER_SIZE = 13;
     constexpr std::size_t FEC_HEADER_SIZE = 7;
+    constexpr std::size_t PROBE_ACK_PAYLOAD_SIZE = sizeof(uint32_t); // echoed_session_id (big-endian)
     constexpr std::size_t MAX_FEC_GROUP_SIZE = 4;
     constexpr std::size_t MAX_CTRL_PAYLOAD = MAX_UDP_PAYLOAD - COMMON_HEADER_SIZE;
     constexpr std::size_t MAX_VIDEO_PAYLOAD = MAX_UDP_PAYLOAD - COMMON_HEADER_SIZE - FEC_HEADER_SIZE;
@@ -25,6 +26,13 @@ namespace multipath
         PROBE = 4,
         PROBE_ACK = 5
     };
+
+    // PROBE_ACK conventions (only PROBE_ACK has these exceptions):
+    //  - common_header.type_seq : copy the acknowledged PROBE's type_seq as-is
+    //    (the responder does not allocate a new ACK sequence)
+    //  - common_header.session_id and link_id : still identify the responder
+    //  - payload : PROBE_ACK_PAYLOAD_SIZE bytes, big-endian echoed_session_id
+    //    of the PROBE sender
 
     struct CommonHeader
     {
@@ -51,7 +59,10 @@ namespace multipath
 
 
         //Notice: The data which pointed by payload is read-only but the payload pointer itself is editable
-        const uint8_t *payload = nullptr;     // *payload is point to the segment after the common header. [common_header]-[FEC header][data]
+        // `payload` points to the first byte after the common header.
+        // For FEC packets it points at the 7 B FEC Header: XOR data starts at
+        // payload + FEC_HEADER_SIZE with length payload_length - FEC_HEADER_SIZE.
+        const uint8_t *payload = nullptr;
         bool has_fec_header() const noexcept
         {
             return common_header.type == PacketType::FEC;

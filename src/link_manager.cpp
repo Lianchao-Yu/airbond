@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <sys/random.h>
 #include <iostream>
+#include <cstring>
 
 namespace multipath
 {
@@ -91,20 +92,30 @@ namespace multipath
         if (transport == nullptr || link_id >= links_.size() || links_[link_id].transport != nullptr)
         {
             errno = EINVAL;
+            std::cerr << "add_link: invalid link_id or transport: "
+                      << std::strerror(errno) << '\n';
             return false;
         }
         links_[link_id].transport = std::move(transport);
         // 2. Open the transport and check for errors.
         if (!links_[link_id].transport->open())
         {
+            const int err = errno;
             links_[link_id].transport.reset();
+            std::cerr << "add_link: link " << static_cast<int>(link_id)
+                      << " open failed: " << std::strerror(err) << '\n';
+            errno = err;
             return false;
         }
         // 3. Register the transport's fd with epoll to receive EPOLLIN events.
         int fd = links_[link_id].transport->fd();
         if (!epoll_.add(fd, EPOLLIN, link_id))
         {
+            const int err = errno;
             links_[link_id].transport->close();
+            std::cerr << "add_link: link " << static_cast<int>(link_id)
+                      << " epoll_ctl(ADD) failed: " << std::strerror(err) << '\n';
+            errno = err;
             return false;
         }
         return true;
@@ -169,23 +180,21 @@ namespace multipath
         // 2.send first probes
         for (size_t i = 0; i < links_.size(); i++)
         {
+            if(links_[i].transport == nullptr) continue;
             if (!send_probe_once(uint8_t(i), links_[i].next_probe_seq++, session_id_))
             {
-                std::cerr << "fail to send probe in link" << i << '\n';
+                const int err = errno;
+                std::cerr << "fail to send probe in link " << i
+                          << ": " << std::strerror(err) << '\n';
             }
         }
         // 3.start the loop
         running_ = true;
         while (running_)
         {
-            bool done = poll_once(-1); // Block waitting here until epoll event triggered and done with the dispatched tasks
-            if (done < 0)
+            if (!poll_once(-1))
             {
-                if (errno == EINTR)
-                {
-                    continue; // 被信号中断，重新 wait
-                }
-                std::perror("epoll_wait");
+                std::perror("poll_once");
                 return -1;
             }
         }
@@ -212,16 +221,19 @@ namespace multipath
                 slot.pending.pop_front();
                 slot.status.probes_lost++;
                 slot.status.consecutive_timeouts++; // 连续超时次数
-                if (slot.status.consecutive_timeouts > cfg_.degraded_threshold)
-                    slot.status.state = LinkState::Degraded; // 降级
-                else if (slot.status.consecutive_timeouts > cfg_.down_threshold)
+                if (slot.status.consecutive_timeouts > cfg_.down_threshold)
                     slot.status.state = LinkState::Down; // 关闭
+                else if (slot.status.consecutive_timeouts > cfg_.degraded_threshold)
+                    slot.status.state = LinkState::Degraded; // 降级
+
             }
 
             // 3. 发送新一轮 probe
             if (!send_probe_once(static_cast<uint8_t>(i), slot.next_probe_seq++, session_id_))
             {
-                std::cerr << "fail to send probe on link " << i << '\n';
+                const int err = errno;
+                std::cerr << "fail to send probe on link " << i
+                          << ": " << std::strerror(err) << '\n';
             }
         }
     }
@@ -278,32 +290,34 @@ namespace multipath
     {
         if (link_id >= links_.size() || links_[link_id].transport == nullptr)
         {
-            return; // invalid link
+            return false; // invalid link
         }
         // if packet type == ACKS
         if (packet.common_header.type == PacketType::PROBE_ACK)
         {
-
+            // PROBE_ACK handling (echoed id check, pending match, RTT/EWMA update) is not implemented yet.
+            return true;
         }
         else if (packet.common_header.type == PacketType::PROBE)
         {
-            // TODO: send back the same session id
             PacketSend acks_packet{};
-            acks_packet.common_header = packet.common_header;            // copy common header
+            acks_packet.common_header = packet.common_header;            // copy common header (incl. PROBE type_seq)
             acks_packet.common_header.type = PacketType::PROBE_ACK;      // replace type to acks probe
-            acks_packet.common_header.payload_length = sizeof(uint32_t); // replace the length of payload
+            acks_packet.common_header.payload_length = PROBE_ACK_PAYLOAD_SIZE; // echoed session id
             acks_packet.common_header.link_id = link_id;                 // replace link_id
-            uint32_t echo_sessionid = packet.common_header.session_id; // copy the echo session id
-            acks_packet.common_header.session_id = session_id_;        // replace session id in the common header
-            uint8_t acks_payload[4]; // Little endian->Big endian
+            uint32_t echo_sessionid = packet.common_header.session_id;   // copy the echoed session id
+            acks_packet.common_header.session_id = session_id_;          // responder's own session id
+            uint8_t acks_payload[PROBE_ACK_PAYLOAD_SIZE]{};              // big-endian echoed session id
             write_uint32(acks_payload, echo_sessionid);
-            acks_packet.data_size = sizeof(uint32_t);
+            acks_packet.data_size = PROBE_ACK_PAYLOAD_SIZE;
             acks_packet.data = acks_payload;
 
             // send packet
             if (!send_packet(link_id, acks_packet))
             {
-                std::cerr << "fail to send ack probe\n";
+                const int err = errno;
+                std::cerr << "fail to send ack probe: " << std::strerror(err) << '\n';
+                errno = err;
                 return false;
             }
             return true;
@@ -318,8 +332,6 @@ namespace multipath
 
             return true;
         }
-
-        return true;
     }
 
     /**
@@ -338,28 +350,37 @@ namespace multipath
 
         // 2. Read data from the transport into a buffer.
         uint8_t buffer[MAX_UDP_PAYLOAD];
-        ssize_t bytes_received = links_[link_id].transport->recv(buffer, sizeof(buffer));
-        if (bytes_received <= 0)
+        constexpr int MAX_PACKET_PROCESS = 32; //Processing a certain number of packets per call, prevent blocked in the loop
+        for (int i = 0; i < MAX_PACKET_PROCESS; i++)
         {
-            return; // No data received or error occurred, ignore the event.
-        }
+            ssize_t bytes_received = links_[link_id].transport->recv(buffer, sizeof(buffer));
+            if (bytes_received < 0)
+            {
+                if (errno == EAGAIN || errno == EWOULDBLOCK)
+                {
+                    return; 
+                }
+                if (errno == EINTR)
+                {
+                    continue;
+                }
+                std::cerr << "recv failed on link " << static_cast<int>(link_id)
+                          << ": " << std::strerror(errno) << '\n';
+                return;
+            }
+            if(bytes_received == 0) return;
 
-        // 3. Decode the received packet and validate it.
-        PacketView packet_view;
-        if (!packet_decode(buffer, static_cast<std::size_t>(bytes_received), packet_view))
-            return; // Decoding failed, ignore the event.
+            // 3. Decode the received packet and validate it.
+            PacketView packet_view{};
+            if (!packet_decode(buffer, static_cast<std::size_t>(bytes_received), packet_view))
+                continue; // Decoding failed, ignore the event.
 
-        // 4. Dispatch the decoded packet to the registered handler if available.
-        if (on_packet_)
-        {
-            on_packet_(link_id, packet_view); // Call the handler with the link_id and decoded packet.
+            // 4. Dispatch: recv_packet handles PROBE / PROBE_ACK itself and
+            //    forwards other types to the registered handler.
+            recv_packet(link_id, packet_view);
         }
     }
 
-    uint32_t LinkManager::session_id() const noexcept
-    {
-        return session_id_;
-    }
 
     /*
      */
@@ -369,6 +390,7 @@ namespace multipath
         // 1.Validate link_id and check if the link slot is occupied.
         if (link_id >= links_.size() || links_[link_id].transport == nullptr)
         {
+            errno = EINVAL;
             return false;
         }
         auto &link = links_[link_id];
