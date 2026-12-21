@@ -287,10 +287,11 @@ void expect_roundtrip(PacketType type, const uint8_t* data, std::size_t data_siz
 
 void test_roundtrip_all_packet_types() {
     const uint8_t data[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    const uint8_t probe_ack[4] = {0x01, 0x02, 0x03, 0x04};  // echoed session id
     expect_roundtrip(PacketType::CTRL, data, sizeof(data));
     expect_roundtrip(PacketType::VIDEO, data, sizeof(data));
     expect_roundtrip(PacketType::PROBE, nullptr, 0);
-    expect_roundtrip(PacketType::PROBE_ACK, nullptr, 0);
+    expect_roundtrip(PacketType::PROBE_ACK, probe_ack, sizeof(probe_ack));
     expect_roundtrip(PacketType::FEC, data, sizeof(data), 1);
     expect_roundtrip(PacketType::FEC, data, sizeof(data), 4);
 }
@@ -461,6 +462,18 @@ void test_negative_packet_decode_rejects_bad_input() {
     const PacketSend tiny = make_send(PacketType::FEC, nullptr, 0);
     uint8_t tiny_buf[multipath::MAX_UDP_PAYLOAD] = {};
     CHECK(!multipath::packet_encode(tiny, tiny_buf, sizeof(tiny_buf)));
+
+    // PROBE_ACK with payload_length 0 or != 4 is rejected by the header validator.
+    for (uint16_t bad_len : {uint16_t{0}, uint16_t{3}, uint16_t{5}}) {
+        CommonHeader h = sample_header();
+        h.type = PacketType::PROBE_ACK;
+        h.payload_length = bad_len;
+        uint8_t ack_buf[multipath::COMMON_HEADER_SIZE + 8] = {};
+        CHECK(multipath::encode_common_header(h, ack_buf, sizeof(ack_buf)));
+        CHECK(!multipath::packet_decode(ack_buf,
+                                        multipath::COMMON_HEADER_SIZE + bad_len, view));
+        CHECK(unchanged());
+    }
 }
 
 void test_negative_packet_encode_rejects_bad_input() {
@@ -515,6 +528,17 @@ void test_negative_packet_encode_rejects_bad_input() {
     p = make_send(PacketType::CTRL, nullptr, 0);
     CHECK(!multipath::packet_encode(p, buf, sizeof(buf)));
 
+    // PROBE_ACK must carry exactly 4 bytes (echoed session id): 0 and non-4 reject.
+    const uint8_t probe_ack[4] = {0x01, 0x02, 0x03, 0x04};
+    p = make_send(PacketType::PROBE_ACK, nullptr, 0);
+    CHECK(!multipath::packet_encode(p, buf, sizeof(buf)));
+    p = make_send(PacketType::PROBE_ACK, probe_ack, 3);
+    CHECK(!multipath::packet_encode(p, buf, sizeof(buf)));
+    p = make_send(PacketType::PROBE_ACK, probe_ack, 5);
+    CHECK(!multipath::packet_encode(p, buf, sizeof(buf)));
+    p = make_send(PacketType::PROBE_ACK, probe_ack, sizeof(probe_ack));
+    CHECK(multipath::packet_encode(p, buf, sizeof(buf)));
+
     // oversize: CTRL > 1187, VIDEO > 1180, FEC data > 1180
     static uint8_t big[multipath::MAX_UDP_PAYLOAD] = {};
     p = make_send(PacketType::CTRL, big, multipath::MAX_CTRL_PAYLOAD + 1);
@@ -546,7 +570,9 @@ void test_boundary_validate_payload_lengths() {
         {PacketType::FEC, 1188, false},
 
         {PacketType::PROBE, 0, true},     {PacketType::PROBE, 1, false},
-        {PacketType::PROBE_ACK, 0, true}, {PacketType::PROBE_ACK, 1, false},
+        // PROBE_ACK carries a 4 B echoed session id: only length 4 is valid.
+        {PacketType::PROBE_ACK, 0, false}, {PacketType::PROBE_ACK, 1, false},
+        {PacketType::PROBE_ACK, 4, true},
     };
 
     for (const PayloadCase& c : cases) {
@@ -835,8 +861,9 @@ void test_protocol_over_udp() {
                          payload, sizeof(payload), 4);
     expect_udp_roundtrip(server, client, server_port, PacketType::PROBE,
                          nullptr, 0);
+    const uint8_t probe_ack[4] = {0x01, 0x02, 0x03, 0x04};
     expect_udp_roundtrip(server, client, server_port, PacketType::PROBE_ACK,
-                         nullptr, 0);
+                         probe_ack, sizeof(probe_ack));
 
     // Maximum-size datagrams (total UDP payload 1200 B) over loopback.
     static uint8_t max_payload[multipath::MAX_UDP_PAYLOAD] = {};
