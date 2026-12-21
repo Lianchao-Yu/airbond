@@ -17,17 +17,18 @@ enum class LinkState { Down = 0, Degraded = 1, Active = 2 };
 struct ProbeConfig {
     uint64_t probe_interval_ns = 100'000'000ULL;
     uint64_t probe_timeout_ns = 300'000'000ULL;
-    double ewma_alpha = 0.125;
+    double EWMA_alpha_rtt = 0.125;  //used for updating the jitter
+    double EWMA_beta_diff = 0.25;   //used for updating the rtt
     uint32_t degraded_threshold = 3; // consecutive timeouts > 3 -> Degraded (avoids jitter)
     uint32_t down_threshold = 5;     // consecutive timeouts > 5 -> Down
 };
 
 /**
- * @param rtt_ms: round trip time
+ * @param rtt_ms: Round trip time with EWMA
  * @param probes_sent: The number of probe sent
  * @param acks_received: The number of acks probe received
  * @param packet_loss_rate: Packet loss rate
- * @param jitter_ms: EWMA signal quality calcuate
+ * @param jitter_ms: Signal fluctuation with EWMA
  */
 struct LinkStatus {
     LinkState state = LinkState::Down;
@@ -73,6 +74,7 @@ public:
     bool poll_once(int timeout_ms);  // one epoll batch (for tests)
     void on_timer();
     void stop() { running_ = false; }
+
     
 
     // Get the session ID associated with this LinkManager.
@@ -93,6 +95,8 @@ private:
         std::unique_ptr<Transport> transport;
         LinkStatus status{};  //save the link status, including rtt, ewma, etc.
         std::deque<PendingProbe> pending; //pending probe deque. 
+        static constexpr std::size_t kMaxLossWindow = 20; //loss window size
+        std::deque<bool> loss_window; // true = 丢包，false = 收到 ACK
         uint32_t next_probe_seq = 0, peer_session_id = 0, peer_probe_seq = 0;
         bool has_peer = false;
     };
@@ -101,7 +105,9 @@ private:
     void on_readable(uint8_t link_id); // recv + decode + dispatch
     bool send_probe_once(uint8_t link_id, uint32_t seq,
                         uint32_t session_id);
-
+    bool handle_probe_packet(uint8_t link_id, const PacketView &packet);
+    bool update_status(uint8_t link_id, Clock::time_point sent_at); // update rtt, jitter, etc
+    bool handle_probe_ack(uint8_t link_id, const PacketView& packet); // handle ack packet
     
     static constexpr uint32_t kTimerTag = 0x80000000u; // epoll tag for timerfd events
     static constexpr uint32_t kMaxLinks = MAX_LINKS; // maximum number of links supported
@@ -112,7 +118,8 @@ private:
     ProbeConfig cfg_{};  //Configure the probe. 
     uint32_t session_id_ = 0;  //the session_id is dedicated for each link manager.
     bool running_ = false;
-    
+    void loss_window_update(uint8_t link_id, bool lost); //update the lost rate. true = 丢包，false = 收到 ACK
+    void update_link_state(uint8_t link_id); //更新链路状况, Down/Up
 };
 
 }  // namespace multipath

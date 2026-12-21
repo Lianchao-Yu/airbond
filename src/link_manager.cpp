@@ -180,7 +180,8 @@ namespace multipath
         // 2.send first probes
         for (size_t i = 0; i < links_.size(); i++)
         {
-            if(links_[i].transport == nullptr) continue;
+            if (links_[i].transport == nullptr)
+                continue;
             if (!send_probe_once(uint8_t(i), links_[i].next_probe_seq++, session_id_))
             {
                 const int err = errno;
@@ -214,6 +215,8 @@ namespace multipath
         for (size_t i = 0; i < links_.size(); ++i)
         {
             auto &slot = links_[i];
+            if (slot.transport == nullptr)
+                continue;
             // 2. 清理超时的 pending probe（计入丢包 / 更新链路状态）
             while (!slot.pending.empty() &&
                    (now - slot.pending.front().sent_at) >= timeout)
@@ -221,11 +224,8 @@ namespace multipath
                 slot.pending.pop_front();
                 slot.status.probes_lost++;
                 slot.status.consecutive_timeouts++; // 连续超时次数
-                if (slot.status.consecutive_timeouts > cfg_.down_threshold)
-                    slot.status.state = LinkState::Down; // 关闭
-                else if (slot.status.consecutive_timeouts > cfg_.degraded_threshold)
-                    slot.status.state = LinkState::Degraded; // 降级
-
+                loss_window_update(i, true);        // 更新丢包滑动窗口
+                update_link_state(i);               //更新每个链路的工作状态
             }
 
             // 3. 发送新一轮 probe
@@ -295,43 +295,140 @@ namespace multipath
         // if packet type == ACKS
         if (packet.common_header.type == PacketType::PROBE_ACK)
         {
-            // PROBE_ACK handling (echoed id check, pending match, RTT/EWMA update) is not implemented yet.
-            return true;
+            return handle_probe_ack(link_id, packet);
         }
-        else if (packet.common_header.type == PacketType::PROBE)
+        if (packet.common_header.type == PacketType::PROBE) // handle probe packet
         {
-            PacketSend acks_packet{};
-            acks_packet.common_header = packet.common_header;            // copy common header (incl. PROBE type_seq)
-            acks_packet.common_header.type = PacketType::PROBE_ACK;      // replace type to acks probe
-            acks_packet.common_header.payload_length = PROBE_ACK_PAYLOAD_SIZE; // echoed session id
-            acks_packet.common_header.link_id = link_id;                 // replace link_id
-            uint32_t echo_sessionid = packet.common_header.session_id;   // copy the echoed session id
-            acks_packet.common_header.session_id = session_id_;          // responder's own session id
-            uint8_t acks_payload[PROBE_ACK_PAYLOAD_SIZE]{};              // big-endian echoed session id
-            write_uint32(acks_payload, echo_sessionid);
-            acks_packet.data_size = PROBE_ACK_PAYLOAD_SIZE;
-            acks_packet.data = acks_payload;
+            return handle_probe_packet(link_id, packet);
+        }
+        if (on_packet_)
+        {
+            on_packet_(link_id, packet); // invoke callback function to handle packet
+        }
+        return true;
+    }
 
-            // send packet
-            if (!send_packet(link_id, acks_packet))
-            {
-                const int err = errno;
-                std::cerr << "fail to send ack probe: " << std::strerror(err) << '\n';
-                errno = err;
-                return false;
-            }
+    bool LinkManager::handle_probe_ack(uint8_t link_id, const PacketView &packet)
+    {
+        if (packet.payload == nullptr || packet.common_header.payload_length != PROBE_ACK_PAYLOAD_SIZE)
+            return true;
+
+        uint32_t echo_sessionid = 0; // get echo_sessionid field in the packet.
+        if (!read_uint32(packet.payload, echo_sessionid))
+            return true;
+
+        //Local device restart, drop the old packet.
+        if (echo_sessionid != session_id_ || packet.common_header.session_id == 0)
+            return true;
+
+        // find out the matched probe
+        const uint32_t ack_seq = packet.common_header.type_seq;
+        auto sent_probe = std::find_if(links_[link_id].pending.begin(), links_[link_id].pending.end(),
+                                       [ack_seq](const PendingProbe &sent)
+                                       { return sent.type_seq == ack_seq; });
+        if (sent_probe == links_[link_id].pending.end())
+        {
+            ++links_[link_id].status.duplicate_acks;
             return true;
         }
 
+        // If Peer node restart. Clear all previous status.
+        const auto sent_at = sent_probe->sent_at;
+        if (links_[link_id].has_peer && (packet.common_header.session_id != links_[link_id].peer_session_id))
+        {   
+            LinkStatus newStatus{};
+            links_[link_id].pending.clear();            
+            links_[link_id].status = newStatus;
+            links_[link_id].status.probes_sent = 1;
+            links_[link_id].loss_window.clear();
+        }
+        //else, successfully receving the ack probe!
+        else links_[link_id].pending.erase(sent_probe); 
+
+        update_status(link_id, sent_at);
+        loss_window_update(link_id, false); // update loss window
+
+        // update other status
+        links_[link_id].status.acks_received++;
+        links_[link_id].status.consecutive_timeouts = 0; // clear timeout counter
+        links_[link_id].peer_session_id = packet.common_header.session_id;
+        links_[link_id].has_peer = true;
+
+        // Re-evaluate link state == Active/Degraded/Down
+        update_link_state(link_id);               
+        return true;
+    }
+
+    bool LinkManager::update_status(uint8_t link_id, Clock::time_point sent_at) // update rtt, jitter, etc
+    {
+        auto now = Clock::now(); // record the time when received the acks probe
+        const double sample_rtt = std::chrono::duration<double, std::milli>(now - sent_at).count(); // calculate rtt
+        // links_[link_id].pending.erase(sent_probe);
+        if (links_[link_id].status.acks_received == 0)
+        {
+            links_[link_id].status.rtt_ms = sample_rtt;
+        }
         else
         {
-            if (on_packet_)
-            {
-                on_packet_(link_id, packet); // invoke callback function to handle packet
-            }
+            // update rtt and ewma
+            double rtt_old = links_[link_id].status.rtt_ms;       // get previous rtt
+            double jitter_old = links_[link_id].status.jitter_ms; // get previous jitter
 
-            return true;
+            const double diff = std::abs(sample_rtt - rtt_old);
+            links_[link_id].status.jitter_ms = (1 - cfg_.EWMA_beta_diff) * jitter_old + cfg_.EWMA_beta_diff * diff;
+            links_[link_id].status.rtt_ms = (1 - cfg_.EWMA_alpha_rtt) * rtt_old + cfg_.EWMA_alpha_rtt * sample_rtt;
         }
+
+        return true;
+    }
+
+    void LinkManager::loss_window_update(uint8_t link_id, bool lost) // update the lost rate. true = 丢包，false = 收到 ACK
+    {
+
+        static_assert(LinkSlot::kMaxLossWindow > 0, "kMaxLossWindow must be greater than 0");
+        if (link_id >= links_.size())
+        {
+            return;
+        }
+
+        auto &slot = links_[link_id];
+        auto &w = slot.loss_window;
+
+        // 预热期不 pop（避免空队列未定义行为）；满窗才弹出最旧样本
+        while (w.size() >= LinkSlot::kMaxLossWindow)
+        {
+            w.pop_front();
+        }
+        w.push_back(lost);
+
+        // push_back 后 w.size() >= 1，预热期分母用当前已结案样本数 w.size()
+        const auto lost_count = std::count(w.begin(), w.end(), true);
+        slot.status.packet_loss_rate = static_cast<double>(lost_count) / static_cast<double>(w.size());
+    }
+
+    bool LinkManager::handle_probe_packet(uint8_t link_id, const PacketView &packet)
+    {
+        PacketSend acks_packet{};
+        acks_packet.common_header = packet.common_header;                  // copy common header (incl. PROBE type_seq)
+        acks_packet.common_header.type = PacketType::PROBE_ACK;            // replace type to acks probe
+        acks_packet.common_header.payload_length = PROBE_ACK_PAYLOAD_SIZE; // echoed session id
+        acks_packet.common_header.link_id = link_id;                       // replace link_id
+        uint32_t echo_sessionid = packet.common_header.session_id;         // copy the echoed session id
+        acks_packet.common_header.session_id = session_id_;                // responder's own session id
+        uint8_t acks_payload[PROBE_ACK_PAYLOAD_SIZE]{};                    // big-endian echoed session id
+        write_uint32(acks_payload, echo_sessionid);
+        acks_packet.data_size = PROBE_ACK_PAYLOAD_SIZE;
+        acks_packet.data = acks_payload;
+
+        // send packet
+        if (!send_packet(link_id, acks_packet))
+        {
+            const int err = errno;
+            std::cerr << "fail to send ack probe: " << std::strerror(err) << '\n';
+            errno = err;
+            return false;
+        }
+        return true;
     }
 
     /**
@@ -350,7 +447,7 @@ namespace multipath
 
         // 2. Read data from the transport into a buffer.
         uint8_t buffer[MAX_UDP_PAYLOAD];
-        constexpr int MAX_PACKET_PROCESS = 32; //Processing a certain number of packets per call, prevent blocked in the loop
+        constexpr int MAX_PACKET_PROCESS = 32; // Processing a certain number of packets per call, prevent blocked in the loop
         for (int i = 0; i < MAX_PACKET_PROCESS; i++)
         {
             ssize_t bytes_received = links_[link_id].transport->recv(buffer, sizeof(buffer));
@@ -358,7 +455,7 @@ namespace multipath
             {
                 if (errno == EAGAIN || errno == EWOULDBLOCK)
                 {
-                    return; 
+                    return;
                 }
                 if (errno == EINTR)
                 {
@@ -368,7 +465,8 @@ namespace multipath
                           << ": " << std::strerror(errno) << '\n';
                 return;
             }
-            if(bytes_received == 0) return;
+            if (bytes_received == 0)
+                return;
 
             // 3. Decode the received packet and validate it.
             PacketView packet_view{};
@@ -380,7 +478,6 @@ namespace multipath
             recv_packet(link_id, packet_view);
         }
     }
-
 
     /*
      */
@@ -418,5 +515,27 @@ namespace multipath
         link.status.probes_sent++;
         return true;
     }
+
+void LinkManager::update_link_state(uint8_t link_id)
+{
+    if (link_id >= links_.size()) return;
+
+    // Not connected or too many timeouts -> Down
+    if (!links_[link_id].has_peer ||
+        links_[link_id].status.consecutive_timeouts >= cfg_.down_threshold)
+    {
+        links_[link_id].status.state = LinkState::Down;
+    }
+    // Consecutive timeouts hit warning limit -> Degraded
+    else if (links_[link_id].status.consecutive_timeouts >= cfg_.degraded_threshold)
+    {
+        links_[link_id].status.state = LinkState::Degraded;
+    }
+    // Otherwise -> Up
+    else
+    {
+        links_[link_id].status.state = LinkState::Active;
+    }
+}
 
 } // namespace multipath

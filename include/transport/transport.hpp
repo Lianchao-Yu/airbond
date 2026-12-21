@@ -28,6 +28,12 @@ public:
 
     // Send exactly one complete datagram/frame.
     // Returns true only if the whole packet was sent.
+    // Returns false on error (errno is set) or if the transport is closed.
+    /** @brief Send a datagram/frame.
+     * @param data Pointer to the data to send. Normally points to the first byte of the common header.
+     * @param len Length of the data to send. 
+     * @return true if the whole packet was sent, false otherwise.
+     */
     virtual bool send(const uint8_t* data, std::size_t len) noexcept = 0;
 
     // Receive one complete datagram/frame into buf.

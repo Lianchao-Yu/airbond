@@ -2,8 +2,8 @@
 
 ## Status
 
-Phase: **P2 in progress** — P2.1–P2.4 done (Socket RAII, single-link UDP, dual-link SO_BINDTODEVICE, non-blocking epoll loop); 426 checks pass.
-Last commit: `854b38b feat:pass dual rx/tx`
+Phase: **P2 in progress** — P2.1–P2.5 core done (Socket RAII, UDP Transport, epoll loop, timerfd + probe/RTT); 559 checks pass.
+Last commit: `bf016e3 feat(P2.5): complete LinkManager probe and event handling`
 
 ## 2026-12-12
 
@@ -58,6 +58,24 @@ Last commit: `854b38b feat:pass dual rx/tx`
 | P2.4 Tests | dual-link send/receive Pi↔PC passed; `udp_link_test` loopback echo 3/3; `ctest` 1/1, 426/426 checks |
 | Docs | `studynote/0.Intro select_poll_epoll.md` + `.drawio` + `.svg`; `How2Test.md` dual-link UDP test steps |
 
+## 2026-12-18
+
+| Item | Result |
+|---|---|
+| TimerFd RAII | `TimerFd`: `CLOCK_MONOTONIC`, `TFD_CLOEXEC` / `TFD_NONBLOCK`, move-only; `set_relative` / `set_absolute` / `disarm` / `consume` |
+| Architecture split | `include/linkmanager/` (`link_manager`, `epoll`, `timerfd`), `include/protocal/`, `include/transport/` |
+| Transport abstraction | `Transport` abstract interface (`open` / `close` / `fd` / `send` / `recv`); `SocketFd` renamed `UdpTransport` and implements it |
+| Protocol over UDP | Loopback test: encode → `send` → `recv` → decode for all 5 types + 1200 B max + truncated reject; 559 checks |
+| LinkManager framework | `LinkSlot`, `ProbeConfig`, `LinkStatus`, `LinkState`; epoll/timer probes (`PROBE` / `PROBE_ACK`), pending queue, RTT/jitter EWMA, loss stats, send/receive outlets |
+
+## 2026-12-19
+
+| Item | Result |
+|---|---|
+| P2.5 complete | Implemented `LinkManager` lifecycle (`init` / `add_link` / `remove_link`), `run` / `poll_once`, event dispatch, `send_packet`, packet callback |
+| Probe handling | `start_probe` / `stop_probe`, `probe_once`, timed probe send, `PROBE_ACK` reply/validation, modulo-2^32 sequence compare, timeout expiry, `disable_link` on `EPOLLERR/EPOLLHUP` |
+| Verification | Build `-Werror` clean; `ctest` 1/1; UDP loopback probe/ack test (`sent=1 acks=1`, RTT recorded, link add/remove) passed |
+
 ## Next
 
 - ~~decode_packet()~~
@@ -69,7 +87,9 @@ Last commit: `854b38b feat:pass dual rx/tx`
 - ~~P2.3	多物理链路绑定	SO_BINDTODEVICE、Routing	2–4h~~
 
 - ~~P2.4	非阻塞事件循环	epoll、O_NONBLOCK	2–3h~~
-- P2.5	链路探测	timerfd、RTT、EWMA	3–4h
+- ~~P2.5	链路探测	timerfd、RTT、EWMA	3–4h~~
 - P2.6	链路状态机	超时、故障检测、重连	2–3h
 - P2.7	批量 I/O 优化	recvmmsg、sendmmsg	2–3h
 - P2.8	集成与故障测试	tc netem、Wireshark	2–4h
+
+
