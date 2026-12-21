@@ -2,8 +2,8 @@
 
 ## Status
 
-Phase: **P2 in progress** — P2.1–P2.5 core done (Socket RAII, UDP Transport, epoll loop, timerfd + probe/RTT); 559 checks pass.
-Last commit: `bf016e3 feat(P2.5): complete LinkManager probe and event handling`
+Phase: **P2 in progress** — P2.1–P2.5 complete (Socket RAII, UDP Transport, epoll loop, timerfd + probe/RTT/loss/link state); 575 checks pass.
+Last commit: `33d6c8a fix(P2.5): harden probe timeout, ack and link state handling`
 
 ## 2026-12-12
 
@@ -75,6 +75,24 @@ Last commit: `bf016e3 feat(P2.5): complete LinkManager probe and event handling`
 | P2.5 complete | Implemented `LinkManager` lifecycle (`init` / `add_link` / `remove_link`), `run` / `poll_once`, event dispatch, `send_packet`, packet callback |
 | Probe handling | `start_probe` / `stop_probe`, `probe_once`, timed probe send, `PROBE_ACK` reply/validation, modulo-2^32 sequence compare, timeout expiry, `disable_link` on `EPOLLERR/EPOLLHUP` |
 | Verification | Build `-Werror` clean; `ctest` 1/1; UDP loopback probe/ack test (`sent=1 acks=1`, RTT recorded, link add/remove) passed |
+
+## 2026-12-20
+
+| Item | Result |
+|---|---|
+| PROBE_ACK protocol | `PROBE_ACK_PAYLOAD_SIZE = 4 B`: payload carries big-endian `echoed_session_id`; header `session_id` is responder's own, `type_seq` copied from PROBE |
+| LinkManager probe ACK | `handle_probe_packet()` replies ACK; `handle_probe_ack()` matches pending, checks echoed session, updates RTT/jitter EWMA |
+| Loss / link state | 20-sample loss sliding window; `consecutive_timeouts` thresholds: `>= 3` Degraded, `>= 5` Down; ACK resets timeout counter and returns to Active |
+| Session ID | `generate_sessionid()` via `getrandom()`; fallback to `1` if syscall fails or returns 0 |
+| Unit tests | PROBE_ACK expectations updated to 4 B payload; `575/575 checks passed` |
+
+## 2026-12-21
+
+| Item | Result |
+|---|---|
+| Self-check fixes | `session_id == 0` fallback; first-sample `jitter_ms = 0`; `handle_probe_ack` bounds guard; timeout state update once per round; drain loop until `EAGAIN`; probe seq increments only after successful send |
+| Docs | `check.md`: pre-release checklist verification + 5 loopback self-test results |
+| Verification | `-Werror` build clean; `ctest` 1/1; 5 self-tests passed (no-peer Down invariant, normal Active, outage Degraded→Down→recovery, peer restart reset, duplicate ACK isolation) |
 
 ## Next
 
