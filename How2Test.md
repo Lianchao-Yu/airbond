@@ -89,6 +89,10 @@ sudo ./scripts/netem_test.sh run lo loss:50% 7 -- \
   ./build/bin/link_manager_demo --seconds 5 --port 9603
 ```
 
+实测结果（2026-12-22）：`loss:25%` 下 `Active -> Degraded`（丢包继续叠加时会短暂 `Down`，
+随后有 ACK 回到 `Degraded`）；`loss:50%` 下 `Active -> Degraded -> Down`；
+先注入 30% 丢包 3s 再清除 netem，约 2.5s 后 loss 降到 `< 0.10` 并恢复 `Active`。
+
 ## 3. Pi ↔ WSL 通信测试
 
 两端都编译本仓库（WSL 里同样 `cmake -S . -B build -G Ninja && cmake --build build`）。
@@ -126,7 +130,8 @@ t=0.10 state=Active   sent=1 acks=1 lost=0 loss=0.00 rtt=0.xx jitter=0.00
 
 ### 双链路同时探测（Pi eth0 + wlan0）
 
-WSL 能看到两块网卡地址时（`ifconfig` 里有 `10.77.0.2` 和 `10.83.222.238`），可同时走两条链路：
+WSL 能看到两块网卡地址时（本机 WSL `ifconfig`：`eth0 = 10.83.222.238` 对应 PC Wi-Fi，
+`eth1 = 10.77.0.2` 对应 PC 直连以太网），可同时走两条链路：
 
 **Pi 端（responder 分别绑定 eth0 / wlan0 的 9600）：**
 
@@ -162,6 +167,18 @@ t=0.10 link=1(wlan0) state=Active sent=1 acks=1 lost=0 loss=0.00 ...
 - responder 的 `--links` 是 `iface=本地IP`，`iface` 用于 `SO_BINDTODEVICE`（权限不足时加 `sudo`，`-` 表示跳过绑定）；prober 的 `--links` 是 `label=对端IP`，`label` 仅用于显示，源地址由路由选择。
 - WSL 需要有到 `10.77.0.0/24` 的路由（本机 `eth1=10.77.0.2` 即为直连口，`ip route` 可确认）；若没有，eth0 那条会停在 Down。
 - Pi 端可另开终端 `sudo tcpdump -ni any 'udp port 9600'` 确认请求/ACK 分别从 eth0 和 wlan0 收发。
+- 先起 responder 再跑 prober；同一端口重复启动第二个 responder 会报
+  `responder: failed to bind 0.0.0.0:9600`（可用 `ss -lunp | grep :9600` 排查）。
+  prober 前几秒 `acks=0` 说明 responder 还没起来，进入 Active 后即正常。
+
+**实测结果（2026-12-22，Pi 5 ↔ WSL）：**
+
+| 链路 | 状态 | 结果 | RTT | Jitter |
+|---|---|---|---|---|
+| link 0（eth0 直连） | Active | 96/96，loss 0% | 1.25–1.33 ms | 0.14–0.19 ms |
+| link 1（wlan0 Wi-Fi） | Active | 96/96，loss 0% | 10.25–14.45 ms | 2.41–8.73 ms |
+
+RTT 差异与直连以太网 / Wi-Fi 特性一致，说明两条链路分别走 Pi 的 `eth0` 和 `wlan0`。
 
 参数：`--role loopback|prober|responder`（默认 loopback）、`--links`、`--bind`、`--peer`、`--port`、
 `--seconds`、`--interval-ms`（默认 100 ms），可选 `--iface eth0|wlan0` 按网卡绑定。

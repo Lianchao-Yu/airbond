@@ -2,8 +2,8 @@
 
 ## Status
 
-Phase: **P2 in progress** — P2.1–P2.5 complete (Socket RAII, UDP Transport, epoll loop, timerfd + probe/RTT/loss/link state); 575 checks pass.
-Last commit: `33d6c8a fix(P2.5): harden probe timeout, ack and link state handling`
+Phase: **P2 complete** — P2.1–P2.6 + P2.8 done (P2.7 deferred to P5); 1202 checks pass.
+Last commit: `92d49b0 feat(P2.6): support multi-link probing in link_manager_demo`
 
 ## 2026-12-12
 
@@ -94,26 +94,21 @@ Last commit: `33d6c8a fix(P2.5): harden probe timeout, ack and link state handli
 | Docs | `check.md`: pre-release checklist verification + 5 loopback self-test results |
 | Verification | `-Werror` build clean; `ctest` 1/1; 5 self-tests passed (no-peer Down invariant, normal Active, outage Degraded→Down→recovery, peer restart reset, duplicate ACK isolation) |
 
+## 2026-12-22
+
+| Item | Result |
+|---|---|
+| P2.6 state quality | Loss-rate/RTT/jitter thresholds + `kMinLossSamples(10)` + recovery hysteresis; `Down -> Degraded -> Active` verified |
+| LinkManager tests | `tests/unit1.cpp` section 8 (10 cases incl. EWMA validation, ACK rejections, peer restart, loss window, state thresholds, RTT/jitter) → 1202/1202 checks, ctest 1/1, ASan/UBSan clean |
+| Local netem | lo `loss:25%` → Degraded, `loss:50%` → Down; temporary 30% loss recovers to Active ~2.5 s after clearing |
+| Pi ↔ WSL dual-link | eth0 96/96 (1.25–1.33 ms), wlan0 96/96 (10.25–14.45 ms), both Active 0% loss |
+| P2.8 failover | Active disconnect PC Wi-Fi ~10s: eth0 stayed Active 188/188 loss 0%; wlan0 Degraded → Down → after reconnect Degraded → Active once loss/jitter thresholds met |
+| Tooling/Docs | `link_manager_demo` roles prober/responder + `--links` multi-link; `How2Test.md`, `Phase/p2.md` updated |
+
 ## Next
 
-- ~~decode_packet()~~
-- ~~encode_packet()~~
-- ~~UDP socket integration~~
-
-- ~~P2.1	UDP Socket 封装	RAII、文件描述符	2–3h~~
-- ~~P2.2	单链路协议收发	bind、sendto、recvfrom	1–2h~~
-- ~~P2.3	多物理链路绑定	SO_BINDTODEVICE、Routing	2–4h~~
-
-- ~~P2.4	非阻塞事件循环	epoll、O_NONBLOCK	2–3h~~
-- ~~P2.5	链路探测	timerfd、RTT、EWMA	3–4h~~
-- P2.6	链路状态机	超时、故障检测、重连	2–3h
-- P2.7	批量 I/O 优化	recvmmsg、sendmmsg	2–3h
-- P2.8	集成与故障测试	tc netem、Wireshark	2–4h
-
-#	内容	说明
-~~1	把 LinkManager 单测并入 tests/	回绕、对端重启、pending 匹配、duplicate_acks、EWMA 数值、20 条丢包窗口、状态阈值、EWMA 非法配置（已有临时测试逻辑可重建）；ctest 能自动跑~~
-
-2	补完 P2.6 状态判定	接入 packet_loss_rate / RTT / jitter 阈值 + 恢复迟滞；修掉 netem 高丢包仍 Active 的问题
-3	真机 P2.8 快速回归	Pi↔PC 双链路：正常 → 拔网线/tc netem 注入 → 状态变化 → 恢复；用 Sample 上报状态
-4	文档收尾	check.md 标记已解决项 / 或合并进 Phase/p2.md，删掉两行注释掉的死字段等小遗留
+- ~~P2.6 链路状态机 / 丢包率/RTT/jitter 判定 + 恢复迟滞~~
+- ~~P2.8 集成与故障测试（netem + Pi↔WSL 双链路断链恢复）~~
+- P2.7 批量 I/O（sendmmsg/recvmmsg）：延后至 P5 性能优化
+- **P3 Control Engine**：控制流多链路冗余发送、64-bit 去重、旧包过滤、控制流优先队列与预算、弱网对比实验
 
