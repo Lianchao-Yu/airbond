@@ -36,7 +36,7 @@ struct LinkStatus {
     uint64_t acks_received = 0;
     uint64_t probes_lost = 0;
     uint64_t duplicate_acks = 0; ///< PROBE_ACKs with no matching pending probe.
-    uint64_t stale_probes = 0;   ///< Old/duplicate PROBEs rejected by sequence check.
+    // uint64_t stale_probes = 0;   ///< Old/duplicate PROBEs rejected by sequence check.
 };
 
 /// @brief Manages up to MAX_LINKS links with a single-threaded epoll/timerfd loop.
@@ -133,7 +133,7 @@ private:
         std::deque<bool> loss_window; ///< true = lost, false = ACK received.
         uint32_t next_probe_seq = 0;
         uint32_t peer_session_id = 0;
-        uint32_t peer_probe_seq = 0;
+        // uint32_t peer_probe_seq = 0;
         bool has_peer = false; ///< Set by a valid PROBE_ACK only.
     };
 

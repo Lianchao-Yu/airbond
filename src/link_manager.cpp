@@ -66,6 +66,14 @@ namespace multipath
             std::exit(EXIT_FAILURE);
         }
 
+        if (!(cfg.EWMA_alpha_rtt > 0.0 && cfg.EWMA_alpha_rtt <= 1.0) ||
+            !(cfg.EWMA_beta_diff > 0.0 && cfg.EWMA_beta_diff <= 1.0))
+        {
+
+            std::fprintf(stderr, "Invalid probe config: EWMA_alpha_rtt/EWMA_beta_diff\n");
+            std::exit(EXIT_FAILURE);
+        }
+
         // 4. Configure the timerfd to fire every probe_interval_ns.
         if (!timer_.set_relative(cfg_.probe_interval_ns, cfg_.probe_interval_ns))
         {
