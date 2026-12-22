@@ -124,7 +124,46 @@ t=0.10 state=Active   sent=1 acks=1 lost=0 loss=0.00 rtt=0.xx jitter=0.00
 并放行 UDP 9600），或启用 WSL mirrored networking 后直接
 `./build/bin/link_manager_demo --role responder --bind 0.0.0.0 --port 9600`。
 
-参数：`--role loopback|prober|responder`（默认 loopback）、`--bind`、`--peer`、`--port`、
+### 双链路同时探测（Pi eth0 + wlan0）
+
+WSL 能看到两块网卡地址时（`ifconfig` 里有 `10.77.0.2` 和 `10.83.222.238`），可同时走两条链路：
+
+**Pi 端（responder 分别绑定 eth0 / wlan0 的 9600）：**
+
+```bash
+./build/bin/link_manager_demo --role responder \
+  --links "eth0=10.77.0.1,wlan0=10.83.222.164" \
+  --port 9600 --seconds 60
+# 输出两行：[responder] link=0 iface=eth0 bind=10.77.0.1:9600
+#           [responder] link=1 iface=wlan0 bind=10.83.222.164:9600
+```
+
+**WSL 端（prober 同时发两路）：**
+
+```bash
+./build/bin/link_manager_demo --role prober \
+  --links "eth0=10.77.0.1,wlan0=10.83.222.164" \
+  --port 9600 --seconds 10
+```
+
+预期两条链路分别进入 Active：
+
+```text
+[prober] link=0 label=eth0 -> peer=10.77.0.1:9600
+[prober] link=1 label=wlan0 -> peer=10.83.222.164:9600
+t=0.10 link=0(eth0) STATE Down -> Active
+t=0.10 link=0(eth0) state=Active sent=1 acks=1 lost=0 loss=0.00 ...
+t=0.10 link=1(wlan0) STATE Down -> Active
+t=0.10 link=1(wlan0) state=Active sent=1 acks=1 lost=0 loss=0.00 ...
+```
+
+说明：
+
+- responder 的 `--links` 是 `iface=本地IP`，`iface` 用于 `SO_BINDTODEVICE`（权限不足时加 `sudo`，`-` 表示跳过绑定）；prober 的 `--links` 是 `label=对端IP`，`label` 仅用于显示，源地址由路由选择。
+- WSL 需要有到 `10.77.0.0/24` 的路由（本机 `eth1=10.77.0.2` 即为直连口，`ip route` 可确认）；若没有，eth0 那条会停在 Down。
+- Pi 端可另开终端 `sudo tcpdump -ni any 'udp port 9600'` 确认请求/ACK 分别从 eth0 和 wlan0 收发。
+
+参数：`--role loopback|prober|responder`（默认 loopback）、`--links`、`--bind`、`--peer`、`--port`、
 `--seconds`、`--interval-ms`（默认 100 ms），可选 `--iface eth0|wlan0` 按网卡绑定。
 
 
