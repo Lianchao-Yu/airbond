@@ -1244,19 +1244,26 @@ void test_linkmanager_loss_window() {
     CHECK(st.state == LinkState::Down);
 
     // One ACK enters the 20-sample window: 19 old losses + 1 success = 0.95.
+    // The full window is already over down_on_loss_rate -> stays Down.
     send_probe_ack(lm, seq, 0, 0x6666u, 0x5555u);
     st = status_of(lm, 0);
     CHECK(st.acks_received == 1);
     CHECK(st.probes_lost == 20);
     CHECK(std::fabs(st.packet_loss_rate - 0.95) < 1e-12);
-    CHECK(st.state == LinkState::Active);
+    CHECK(st.state == LinkState::Down);
 
-    // 19 more ACKs evict all old losses -> rate 0.0.
+    // 19 more ACKs evict old losses; loss-rate hysteresis:
+    // 12/20 (.60) Down -> 11/20 (.55) Degraded -> ... -> 1/20 (.05) Active.
     for (int i = 0; i < 19; ++i) {
         sleep_tick(1);
         lm.on_timer();
         seq = last_probe_seq(*t);
         send_probe_ack(lm, seq, 0, 0x6666u, 0x5555u);
+        st = status_of(lm, 0);
+        if (i == 6) CHECK(st.state == LinkState::Down);      // 12/20 = 0.60
+        if (i == 7) CHECK(st.state == LinkState::Degraded);  // 11/20 = 0.55
+        if (i == 16) CHECK(st.state == LinkState::Degraded); // 2/20 = 0.10 (needs < 0.10 to recover)
+        if (i == 17) CHECK(st.state == LinkState::Active);   // 1/20 = 0.05
     }
     st = status_of(lm, 0);
     CHECK(st.probes_sent == 40);
@@ -1302,16 +1309,84 @@ void test_linkmanager_state_thresholds_and_recovery() {
         CHECK(st.state == e.state);
     }
 
-    // ACK for the pending probe brings the link back to Active.
+    // ACK for the pending probe clears consecutive_timeouts, but the window
+    // now has 7 samples with 5 losses (loss ~0.71): below kMinLossSamples(10)
+    // so loss triggers are off, and not < recover_loss_rate -> a Down link is
+    // lifted to Degraded first, not directly to Active.
     const uint32_t pending_seq = last_probe_seq(*t);
     CHECK(pending_seq == 6);
     send_probe_ack(lm, pending_seq, 0, 0x8888u, 0x7777u);
     st = status_of(lm, 0);
-    CHECK(st.state == LinkState::Active);
+    CHECK(st.state == LinkState::Degraded);
     CHECK(st.consecutive_timeouts == 0);
     CHECK(st.acks_received == 2);
     CHECK(st.probes_lost == 5);
     CHECK(st.probes_sent == 7);
+
+    // Keep receiving ACKs: old losses are evicted from the window, and only
+    // when loss rate drops below recover_loss_rate (< 0.10) does the link
+    // return to Active.
+    constexpr int kExtraAcks = 18;
+    for (int i = 0; i < kExtraAcks; ++i) {
+        sleep_tick(1);
+        lm.on_timer();
+        send_probe_ack(lm, last_probe_seq(*t), 0, 0x8888u, 0x7777u);
+        if (i == kExtraAcks - 2) {
+            st = status_of(lm, 0);
+            CHECK(st.state == LinkState::Degraded); // 2/20 lost = 0.10, needs < 0.10
+        }
+    }
+    st = status_of(lm, 0);
+    CHECK(st.state == LinkState::Active); // 1/20 lost = 0.05
+    CHECK(st.consecutive_timeouts == 0);
+    CHECK(st.acks_received == 2 + kExtraAcks);
+    CHECK(st.probes_sent == 7 + kExtraAcks);
+    CHECK(st.probes_lost == 5);
+}
+
+void test_linkmanager_rtt_jitter_thresholds() {
+    ProbeConfig cfg = probe_cfg_ms(1, 10000, 1.0, 1.0);
+    cfg.degrade_on_rtt_ms = 20.0;
+    cfg.recover_on_rtt_ms = 5.0;
+    cfg.degrade_on_jitter_ms = 20.0;
+    cfg.recover_on_jitter_ms = 15.0;
+    LinkManager lm(0x9999u, cfg);
+    FakeTransport* t = add_fake_link(lm, 0);
+
+    // Fast ACK establishes peer and stays Active.
+    sleep_tick(1);
+    lm.on_timer();
+    send_probe_ack(lm, last_probe_seq(*t), 0, 0xAAAAu, 0x9999u);
+    LinkStatus st = status_of(lm, 0);
+    CHECK(st.state == LinkState::Active);
+    CHECK(st.rtt_ms < cfg.recover_on_rtt_ms);
+
+    // Slow ACK (~30 ms) pushes RTT/jitter over degrade thresholds.
+    sleep_tick(1);
+    lm.on_timer();
+    const uint32_t slow_seq = last_probe_seq(*t);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    send_probe_ack(lm, slow_seq, 0, 0xAAAAu, 0x9999u);
+    st = status_of(lm, 0);
+    CHECK(st.state == LinkState::Degraded);
+    CHECK(st.rtt_ms >= cfg.degrade_on_rtt_ms);
+    CHECK(st.jitter_ms >= cfg.degrade_on_jitter_ms);
+
+    // First fast ACK drops RTT but jitter is still high -> stays Degraded.
+    sleep_tick(1);
+    lm.on_timer();
+    send_probe_ack(lm, last_probe_seq(*t), 0, 0xAAAAu, 0x9999u);
+    st = status_of(lm, 0);
+    CHECK(st.state == LinkState::Degraded);
+    CHECK(st.rtt_ms < cfg.recover_on_rtt_ms);
+
+    // Second fast ACK brings jitter below threshold -> recover Active.
+    sleep_tick(1);
+    lm.on_timer();
+    send_probe_ack(lm, last_probe_seq(*t), 0, 0xAAAAu, 0x9999u);
+    st = status_of(lm, 0);
+    CHECK(st.state == LinkState::Active);
+    CHECK(st.jitter_ms < cfg.recover_on_jitter_ms);
 }
 
 void test_linkmanager_routing_and_probe_reply() {
@@ -1422,6 +1497,7 @@ int main() {
     run("EWMA RTT/jitter update", test_linkmanager_ewma_update);
     run("20-sample loss window", test_linkmanager_loss_window);
     run("state thresholds and recovery", test_linkmanager_state_thresholds_and_recovery);
+    run("RTT/jitter degrade and recover", test_linkmanager_rtt_jitter_thresholds);
     run("packet routing and PROBE reply", test_linkmanager_routing_and_probe_reply);
 
     std::printf("\n%d/%d checks passed\n", g_checks - g_failed, g_checks);

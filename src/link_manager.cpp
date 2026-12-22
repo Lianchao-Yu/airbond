@@ -533,26 +533,43 @@ namespace multipath
         return true;
     }
 
-void LinkManager::update_link_state(uint8_t link_id)
-{
-    if (link_id >= links_.size()) return;
+    // Evaluate link quality
+    void LinkManager::update_link_state(uint8_t link_id)
+    {
+        if (link_id >= links_.size())
+            return;
+        // Stay Down until at least one valid PROBE_ACK is received.
+        if (!links_[link_id].has_peer)
+        {
+            links_[link_id].status.state = LinkState::Down;
+            return;
+        }
 
-    // Not connected or too many timeouts -> Down
-    if (!links_[link_id].has_peer ||
-        links_[link_id].status.consecutive_timeouts >= cfg_.down_threshold)
-    {
-        links_[link_id].status.state = LinkState::Down;
+        // Ignore loss-rate triggers until enough samples accumulate.
+        std::size_t kMinLossSamples = links_[link_id].kMaxLossWindow / 2.0; // Min pre-heat loss sample
+        const bool loss_ready = links_[link_id].loss_window.size() >= kMinLossSamples;
+
+        bool should_down =
+            links_[link_id].status.consecutive_timeouts >= cfg_.down_on_consecutive_timeouts ||
+            (loss_ready && links_[link_id].status.packet_loss_rate >= cfg_.down_on_loss_rate);
+        bool should_degrade =
+            links_[link_id].status.consecutive_timeouts >= cfg_.degrade_on_consecutive_timeouts ||
+            (loss_ready && links_[link_id].status.packet_loss_rate >= cfg_.degrade_on_loss_rate) ||
+            links_[link_id].status.jitter_ms >= cfg_.degrade_on_jitter_ms ||
+            links_[link_id].status.rtt_ms >= cfg_.degrade_on_rtt_ms;
+        bool should_recover =
+            links_[link_id].status.rtt_ms < cfg_.recover_on_rtt_ms &&
+            links_[link_id].status.jitter_ms < cfg_.recover_on_jitter_ms &&
+            links_[link_id].status.packet_loss_rate < cfg_.recover_loss_rate;
+
+        if (should_down)
+            links_[link_id].status.state = LinkState::Down;
+        else if (should_degrade)
+            links_[link_id].status.state = LinkState::Degraded;
+        else if (should_recover)
+            links_[link_id].status.state = LinkState::Active;
+        else if (links_[link_id].status.state == LinkState::Down)
+            links_[link_id].status.state = LinkState::Degraded;
     }
-    // Consecutive timeouts hit warning limit -> Degraded
-    else if (links_[link_id].status.consecutive_timeouts >= cfg_.degraded_threshold)
-    {
-        links_[link_id].status.state = LinkState::Degraded;
-    }
-    // Otherwise -> Up
-    else
-    {
-        links_[link_id].status.state = LinkState::Active;
-    }
-}
 
 } // namespace multipath

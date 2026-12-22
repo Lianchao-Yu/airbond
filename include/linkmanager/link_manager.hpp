@@ -21,8 +21,16 @@ struct ProbeConfig {
     uint64_t probe_timeout_ns = 300'000'000ULL;  ///< Must be >= probe_interval_ns.
     double EWMA_alpha_rtt = 0.125;               ///< RTT factor in (0, 1].
     double EWMA_beta_diff = 0.25;                ///< Jitter factor in (0, 1].
-    uint32_t degraded_threshold = 3;             ///< Degraded when consecutive_timeouts >= this.
-    uint32_t down_threshold = 5;                 ///< Down when consecutive_timeouts >= this.
+
+    uint32_t down_on_consecutive_timeouts = 5;    ///< Down when consecutive_timeouts >= this.
+    double down_on_loss_rate = 0.60;              // 12/20 lost -> Down
+    uint32_t degrade_on_consecutive_timeouts = 3; ///< Degraded when consecutive_timeouts >= this.
+    double degrade_on_loss_rate = 0.20;           // 4/20 lost -> Degraded
+    double degrade_on_rtt_ms = 150.0;             // below 300 ms probe_timeout_ns
+    double degrade_on_jitter_ms = 30.0;           // high jitter degrades, does not kill the link
+    double recover_loss_rate = 0.10;              // loss rate less than this can recover to Active
+    double recover_on_rtt_ms = 100.0;             // rtt less than this can recover to Active
+    double recover_on_jitter_ms = 15.0;           // jitter less than this can recover to Active
 };
 
 /// @brief Snapshot of one link's health and probe statistics.
@@ -129,7 +137,7 @@ private:
         std::unique_ptr<Transport> transport; ///< nullptr means this Link ID is unregistered.
         LinkStatus status{};
         std::deque<PendingProbe> pending;
-        static constexpr std::size_t kMaxLossWindow = 20;
+        static constexpr std::size_t kMaxLossWindow = 20; //Max loss window size
         std::deque<bool> loss_window; ///< true = lost, false = ACK received.
         uint32_t next_probe_seq = 0;
         uint32_t peer_session_id = 0;

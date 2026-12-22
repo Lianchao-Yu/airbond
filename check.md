@@ -64,7 +64,7 @@
 - [x] 尚未收到有效 PROBE_ACK 时连续超时（2 次、3 次）保持 `Down`，不误跳 `Degraded`
 - [x] 只收到对端 PROBE、未收到本端 PROBE_ACK 时 `has_peer == false`
 - [x] 建联后按 `>=` 口径验证：2 -> `Active`，3 -> `Degraded`，4 -> `Degraded`，5 -> `Down`
-- [x] 收到有效 PROBE_ACK 后 `consecutive_timeouts` 清零并回 `Active`
+- [x] 收到有效 PROBE_ACK 后 `consecutive_timeouts` 清零；接入丢包率/RTT/抖动与恢复条件后，窗口未满足恢复门限时先从 `Down` 抬到 `Degraded`，待 loss < `recover_loss_rate` 且 RTT/jitter 达标才回到 `Active`
 
 ---
 
@@ -104,7 +104,7 @@
 
 - 在 `lo` 上执行 `tc qdisc replace dev lo root netem loss 20% delay 10ms 2ms`，双端运行 2.5 s 后已清理 qdisc
 - 实测：`sent=51 acks=32 lost=16 loss=0.450 rtt=19.46ms jitter=1.43ms state=2 (Active)`
-- 观察：双向 20% 丢包下 RTT 约 20 ms（符合双向 10 ms 延迟），jitter/loss 有明显变化；但在 45% 丢包下状态仍为 Active，说明 `update_link_state()` 目前只依据 `consecutive_timeouts`，尚未纳入丢包率/RTT 判定与恢复滞后
+- 观察：双向 20% 丢包下 RTT 约 20 ms（符合双向 10 ms 延迟），jitter/loss 有明显变化；该次测试时状态机仅依据 `consecutive_timeouts`，后续已接入丢包率/RTT/jitter 判定与恢复条件（覆盖见 `tests/unit1.cpp` 第 8 节）
 
 ---
 
