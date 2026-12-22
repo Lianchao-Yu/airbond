@@ -10,26 +10,43 @@
 // Framework-free: a failing CHECK prints its line, run() prints one line per
 // test, and main() returns non-zero if anything failed (so ctest sees it).
 
+#include "linkmanager/link_manager.hpp"
 #include "protocal/protocal.hpp"
+#include "transport/transport.hpp"
 #include "transport/udp_transport.hpp"
 
 #include <arpa/inet.h>
 #include <array>
 #include <cerrno>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
+#include <limits>
+#include <memory>
 #include <netinet/in.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+#include <utility>
+#include <vector>
 
 namespace {
 
 using multipath::CommonHeader;
 using multipath::FecHeader;
+using multipath::LinkManager;
+using multipath::LinkState;
+using multipath::LinkStatus;
 using multipath::PacketType;
 using multipath::PacketView;
 using multipath::PacketSend;
+using multipath::ProbeConfig;
 
 int g_checks = 0;
 int g_failed = 0;
@@ -890,6 +907,471 @@ void test_protocol_over_udp() {
                                              received > 0 ? received : 0), view));
 }
 
+// ================================================================ 8. LinkManager (P2.5/P2.6)
+
+// Test transport: records outgoing datagrams and gives LinkManager a valid
+// epoll-able fd; recv() always reports "no data" (EAGAIN).
+class FakeTransport final : public multipath::Transport {
+public:
+    FakeTransport() : fd_(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {}
+    ~FakeTransport() override { close(); }
+    FakeTransport(const FakeTransport&) = delete;
+    FakeTransport& operator=(const FakeTransport&) = delete;
+
+    bool open() noexcept override { return fd_ >= 0; }
+    void close() noexcept override {
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+    }
+    int fd() const noexcept override { return fd_; }
+    bool send(const uint8_t* data, std::size_t len) noexcept override {
+        if (!send_ok) {
+            errno = EIO;
+            return false;
+        }
+        sent.emplace_back(data, data + len);
+        return true;
+    }
+    ssize_t recv(uint8_t*, std::size_t) noexcept override {
+        errno = EAGAIN;
+        return -1;
+    }
+
+    std::vector<std::vector<uint8_t>> sent;
+    bool send_ok = true;
+
+private:
+    int fd_ = -1;
+};
+
+ProbeConfig probe_cfg_ms(uint64_t interval_ms, uint64_t timeout_ms,
+                         double alpha = 0.125, double beta = 0.25) {
+    ProbeConfig cfg;
+    cfg.probe_interval_ns = interval_ms * 1'000'000ULL;
+    cfg.probe_timeout_ns = timeout_ms * 1'000'000ULL;
+    cfg.EWMA_alpha_rtt = alpha;
+    cfg.EWMA_beta_diff = beta;
+    return cfg;
+}
+
+// Wait long enough for the periodic timerfd to fire at least once.
+void sleep_tick(uint64_t interval_ms) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms + 2));
+}
+
+FakeTransport* add_fake_link(LinkManager& lm, uint8_t link_id = 0) {
+    auto transport = std::make_unique<FakeTransport>();
+    FakeTransport* raw = transport.get();
+    CHECK(lm.add_link(link_id, std::move(transport)));
+    return raw;
+}
+
+LinkStatus status_of(const LinkManager& lm, uint8_t link_id) {
+    LinkStatus st{};
+    CHECK(lm.get_link_status(link_id, st));
+    return st;
+}
+
+uint32_t last_probe_seq(const FakeTransport& transport) {
+    CHECK(!transport.sent.empty());
+    if (transport.sent.empty()) return 0;
+    CommonHeader h{};
+    CHECK(multipath::decode_common_header(transport.sent.back().data(),
+                                          transport.sent.back().size(), h));
+    CHECK(h.type == PacketType::PROBE);
+    return h.type_seq;
+}
+
+// Encode a PROBE_ACK and feed it to LinkManager::recv_packet().
+void send_probe_ack(LinkManager& lm, uint32_t seq, uint8_t link_id,
+                    uint32_t peer_session, uint32_t echoed_session) {
+    uint8_t payload[multipath::PROBE_ACK_PAYLOAD_SIZE] = {};
+    CHECK(multipath::write_uint32(payload, echoed_session));
+
+    PacketSend send{};
+    send.common_header.version = multipath::PROTOCOL_VERSION;
+    send.common_header.type = PacketType::PROBE_ACK;
+    send.common_header.type_seq = seq;
+    send.common_header.link_id = link_id;
+    send.common_header.session_id = peer_session;
+    send.common_header.payload_length = multipath::PROBE_ACK_PAYLOAD_SIZE;
+    send.data = payload;
+    send.data_size = sizeof(payload);
+
+    uint8_t buf[multipath::COMMON_HEADER_SIZE + multipath::PROBE_ACK_PAYLOAD_SIZE] = {};
+    CHECK(multipath::packet_encode(send, buf, sizeof(buf)));
+    PacketView view;
+    CHECK(multipath::packet_decode(buf, sizeof(buf), view));
+    CHECK(lm.recv_packet(link_id, view));
+}
+
+// Run LinkManager construction in a child process to observe config rejection
+// (invalid config calls std::exit(EXIT_FAILURE)).
+int child_linkmanager_exit_code(const ProbeConfig& cfg) {
+    std::fflush(nullptr);
+    const pid_t pid = ::fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        const int devnull = ::open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            ::dup2(devnull, STDERR_FILENO);
+            ::close(devnull);
+        }
+        LinkManager lm(0x1234u, cfg);
+        (void)lm;
+        ::_exit(0);
+    }
+    int status = 0;
+    if (::waitpid(pid, &status, 0) != pid) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+void test_linkmanager_ewma_config_validation() {
+    ProbeConfig cfg = probe_cfg_ms(1, 10);
+    CHECK(child_linkmanager_exit_code(cfg) == 0);
+
+    cfg = probe_cfg_ms(1, 10);
+    cfg.EWMA_alpha_rtt = std::numeric_limits<double>::quiet_NaN();
+    CHECK(child_linkmanager_exit_code(cfg) == 1);
+
+    cfg = probe_cfg_ms(1, 10);
+    cfg.EWMA_beta_diff = std::numeric_limits<double>::quiet_NaN();
+    CHECK(child_linkmanager_exit_code(cfg) == 1);
+
+    cfg = probe_cfg_ms(1, 10);
+    cfg.EWMA_alpha_rtt = 0.0;
+    CHECK(child_linkmanager_exit_code(cfg) == 1);
+
+    cfg = probe_cfg_ms(1, 10);
+    cfg.EWMA_beta_diff = 1.0001;
+    CHECK(child_linkmanager_exit_code(cfg) == 1);
+
+    cfg = probe_cfg_ms(1, 10);
+    cfg.EWMA_alpha_rtt = 1.0;
+    cfg.EWMA_beta_diff = 1.0;
+    CHECK(child_linkmanager_exit_code(cfg) == 0);
+}
+
+void test_linkmanager_session_and_send_failure() {
+    LinkManager auto_session(0, probe_cfg_ms(1, 10));
+    CHECK(auto_session.session_id() != 0);
+
+    LinkManager lm(0x1234u, probe_cfg_ms(1, 10000));
+    FakeTransport* t = add_fake_link(lm, 0);
+
+    LinkStatus st = status_of(lm, 0);
+    CHECK(st.state == LinkState::Down);
+    CHECK(st.probes_sent == 0);
+
+    // Failed send must not create a pending probe or advance the sequence.
+    t->send_ok = false;
+    sleep_tick(1);
+    lm.on_timer();
+    st = status_of(lm, 0);
+    CHECK(st.probes_sent == 0);
+    CHECK(t->sent.empty());
+
+    t->send_ok = true;
+    sleep_tick(1);
+    lm.on_timer();
+    st = status_of(lm, 0);
+    CHECK(st.probes_sent == 1);
+    CHECK(t->sent.size() == 1);
+    CHECK(last_probe_seq(*t) == 0);
+}
+
+void test_linkmanager_probe_ack_and_rtt() {
+    LinkManager lm(0x1234u, probe_cfg_ms(1, 10000));
+    FakeTransport* t = add_fake_link(lm, 0);
+
+    sleep_tick(1);
+    lm.on_timer();
+    CHECK(t->sent.size() == 1);
+    const uint32_t seq = last_probe_seq(*t);
+    CHECK(seq == 0);
+
+    CommonHeader probe_h{};
+    CHECK(multipath::decode_common_header(t->sent.back().data(),
+                                          t->sent.back().size(), probe_h));
+    CHECK(probe_h.type == PacketType::PROBE);
+    CHECK(probe_h.link_id == 0);
+    CHECK(probe_h.session_id == 0x1234u);
+    CHECK(probe_h.payload_length == 0);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    send_probe_ack(lm, seq, 0, 0xAAAA5555u, 0x1234u);
+    LinkStatus st = status_of(lm, 0);
+    CHECK(st.state == LinkState::Active);
+    CHECK(st.probes_sent == 1);
+    CHECK(st.acks_received == 1);
+    CHECK(st.probes_lost == 0);
+    CHECK(st.consecutive_timeouts == 0);
+    CHECK(st.rtt_ms > 0.0);
+    CHECK(st.jitter_ms == 0.0);
+    CHECK(st.packet_loss_rate == 0.0);
+    CHECK(st.duplicate_acks == 0);
+}
+
+void test_linkmanager_ack_rejections() {
+    LinkManager lm(0x2222u, probe_cfg_ms(1, 10000));
+    FakeTransport* t = add_fake_link(lm, 0);
+
+    sleep_tick(1);
+    lm.on_timer();
+    const uint32_t seq = last_probe_seq(*t);
+
+    // Wrong echoed session id (e.g. ACK from before our restart): ignored.
+    send_probe_ack(lm, seq, 0, 0x9999u, 0xDEADu);
+    LinkStatus st = status_of(lm, 0);
+    CHECK(st.acks_received == 0);
+    CHECK(st.duplicate_acks == 0);
+    CHECK(st.state == LinkState::Down);
+
+    // Malformed ACK payload length: ignored without touching counters.
+    uint8_t dummy_payload[multipath::PROBE_ACK_PAYLOAD_SIZE] = {};
+    PacketView malformed{};
+    malformed.common_header.version = multipath::PROTOCOL_VERSION;
+    malformed.common_header.type = PacketType::PROBE_ACK;
+    malformed.common_header.type_seq = seq;
+    malformed.common_header.link_id = 0;
+    malformed.common_header.session_id = 0x9999u;
+    malformed.common_header.payload_length = 0;
+    malformed.payload = dummy_payload;
+    CHECK(lm.recv_packet(0, malformed));
+    st = status_of(lm, 0);
+    CHECK(st.acks_received == 0);
+    CHECK(st.duplicate_acks == 0);
+
+    // Unknown sequence -> duplicate_acks only.
+    send_probe_ack(lm, seq + 100, 0, 0x9999u, 0x2222u);
+    st = status_of(lm, 0);
+    CHECK(st.acks_received == 0);
+    CHECK(st.duplicate_acks == 1);
+    CHECK(st.state == LinkState::Down);
+
+    // Matching ACK consumes the pending probe.
+    send_probe_ack(lm, seq, 0, 0x9999u, 0x2222u);
+    st = status_of(lm, 0);
+    CHECK(st.acks_received == 1);
+    CHECK(st.duplicate_acks == 1);
+    CHECK(st.probes_lost == 0);
+    CHECK(st.state == LinkState::Active);
+
+    // Replaying the same ACK now has no pending probe -> duplicate_acks.
+    send_probe_ack(lm, seq, 0, 0x9999u, 0x2222u);
+    st = status_of(lm, 0);
+    CHECK(st.acks_received == 1);
+    CHECK(st.duplicate_acks == 2);
+    CHECK(st.state == LinkState::Active);
+}
+
+void test_linkmanager_peer_restart() {
+    LinkManager lm(0x1000u, probe_cfg_ms(1, 10000));
+    FakeTransport* t = add_fake_link(lm, 0);
+
+    sleep_tick(1);
+    lm.on_timer();
+    send_probe_ack(lm, last_probe_seq(*t), 0, 0xAAAAu, 0x1000u);
+    LinkStatus st = status_of(lm, 0);
+    CHECK(st.state == LinkState::Active);
+    CHECK(st.acks_received == 1);
+
+    sleep_tick(1);
+    lm.on_timer();
+    const uint32_t seq2 = last_probe_seq(*t);
+    CHECK(seq2 == 1);
+    sleep_tick(1);
+
+    // ACK from a restarted peer (new session id) resets link statistics.
+    send_probe_ack(lm, seq2, 0, 0xBBBBu, 0x1000u);
+    st = status_of(lm, 0);
+    CHECK(st.state == LinkState::Active);
+    CHECK(st.probes_sent == 1);
+    CHECK(st.acks_received == 1);
+    CHECK(st.probes_lost == 0);
+    CHECK(st.duplicate_acks == 0);
+    CHECK(st.consecutive_timeouts == 0);
+    CHECK(st.rtt_ms > 0.0);
+    CHECK(st.jitter_ms == 0.0);
+    CHECK(st.packet_loss_rate == 0.0);
+}
+
+void test_linkmanager_ewma_update() {
+    LinkManager lm(0x3333u, probe_cfg_ms(1, 10000, 0.5, 0.5));
+    FakeTransport* t = add_fake_link(lm, 0);
+
+    sleep_tick(1);
+    lm.on_timer();
+    send_probe_ack(lm, last_probe_seq(*t), 0, 0x4444u, 0x3333u);
+    const LinkStatus s1 = status_of(lm, 0);
+    CHECK(s1.acks_received == 1);
+    CHECK(s1.jitter_ms == 0.0);
+    CHECK(s1.rtt_ms > 0.0);
+
+    sleep_tick(1);
+    lm.on_timer();
+    const uint32_t seq1 = last_probe_seq(*t);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    send_probe_ack(lm, seq1, 0, 0x4444u, 0x3333u);
+
+    const LinkStatus s2 = status_of(lm, 0);
+    CHECK(s2.acks_received == 2);
+    CHECK(s2.rtt_ms > s1.rtt_ms);
+    CHECK(s2.jitter_ms > 0.0);
+    // With alpha = beta = 0.5: |rtt2 - rtt1| == jitter2 (up to rounding).
+    CHECK(std::fabs(std::fabs(s2.rtt_ms - s1.rtt_ms) - s2.jitter_ms) < 1e-6);
+}
+
+void test_linkmanager_loss_window() {
+    // timeout == interval: a probe left unanswered for one tick expires.
+    LinkManager lm(0x5555u, probe_cfg_ms(1, 1));
+    FakeTransport* t = add_fake_link(lm, 0);
+
+    // 21 timer ticks: first sends a probe, next 20 expire it -> 20 losses.
+    uint32_t seq = 0;
+    for (int i = 0; i < 21; ++i) {
+        sleep_tick(1);
+        lm.on_timer();
+        seq = last_probe_seq(*t);
+    }
+    LinkStatus st = status_of(lm, 0);
+    CHECK(st.probes_sent == 21);
+    CHECK(st.probes_lost == 20);
+    CHECK(st.acks_received == 0);
+    CHECK(st.packet_loss_rate == 1.0);
+    CHECK(st.state == LinkState::Down);
+
+    // One ACK enters the 20-sample window: 19 old losses + 1 success = 0.95.
+    send_probe_ack(lm, seq, 0, 0x6666u, 0x5555u);
+    st = status_of(lm, 0);
+    CHECK(st.acks_received == 1);
+    CHECK(st.probes_lost == 20);
+    CHECK(std::fabs(st.packet_loss_rate - 0.95) < 1e-12);
+    CHECK(st.state == LinkState::Active);
+
+    // 19 more ACKs evict all old losses -> rate 0.0.
+    for (int i = 0; i < 19; ++i) {
+        sleep_tick(1);
+        lm.on_timer();
+        seq = last_probe_seq(*t);
+        send_probe_ack(lm, seq, 0, 0x6666u, 0x5555u);
+    }
+    st = status_of(lm, 0);
+    CHECK(st.probes_sent == 40);
+    CHECK(st.acks_received == 20);
+    CHECK(st.probes_lost == 20);
+    CHECK(st.packet_loss_rate == 0.0);
+    CHECK(st.state == LinkState::Active);
+}
+
+void test_linkmanager_state_thresholds_and_recovery() {
+    ProbeConfig cfg = probe_cfg_ms(1, 1);  // default thresholds: 3 / 5
+    LinkManager lm(0x7777u, cfg);
+    FakeTransport* t = add_fake_link(lm, 0);
+
+    // Establish a peer -> Active.
+    sleep_tick(1);
+    lm.on_timer();
+    send_probe_ack(lm, last_probe_seq(*t), 0, 0x8888u, 0x7777u);
+    LinkStatus st = status_of(lm, 0);
+    CHECK(st.state == LinkState::Active);
+    CHECK(st.acks_received == 1);
+    CHECK(st.consecutive_timeouts == 0);
+
+    // Next tick sends seq 1 (no pending -> no timeout).
+    sleep_tick(1);
+    lm.on_timer();
+    CHECK(last_probe_seq(*t) == 1);
+
+    struct Expect {
+        uint32_t consecutive;
+        LinkState state;
+    };
+    const Expect expectations[] = {
+        {1, LinkState::Active},   {2, LinkState::Active},
+        {3, LinkState::Degraded}, {4, LinkState::Degraded},
+        {5, LinkState::Down},
+    };
+    for (const Expect& e : expectations) {
+        sleep_tick(1);
+        lm.on_timer();
+        st = status_of(lm, 0);
+        CHECK(st.consecutive_timeouts == e.consecutive);
+        CHECK(st.state == e.state);
+    }
+
+    // ACK for the pending probe brings the link back to Active.
+    const uint32_t pending_seq = last_probe_seq(*t);
+    CHECK(pending_seq == 6);
+    send_probe_ack(lm, pending_seq, 0, 0x8888u, 0x7777u);
+    st = status_of(lm, 0);
+    CHECK(st.state == LinkState::Active);
+    CHECK(st.consecutive_timeouts == 0);
+    CHECK(st.acks_received == 2);
+    CHECK(st.probes_lost == 5);
+    CHECK(st.probes_sent == 7);
+}
+
+void test_linkmanager_routing_and_probe_reply() {
+    LinkManager lm(0x1357u, probe_cfg_ms(1, 10000));
+    FakeTransport* t = add_fake_link(lm, 0);
+
+    int calls = 0;
+    uint8_t got_link = 0xFF;
+    lm.set_packet_handler([&](uint8_t link_id, const PacketView&) {
+        ++calls;
+        got_link = link_id;
+    });
+
+    uint8_t payload[4] = {1, 2, 3, 4};
+    PacketView ctrl{};
+    ctrl.common_header.type = PacketType::CTRL;
+    ctrl.common_header.payload_length = sizeof(payload);
+    ctrl.payload = payload;
+    CHECK(lm.recv_packet(0, ctrl));
+    CHECK(calls == 1);
+    CHECK(got_link == 0);
+    CHECK(!lm.recv_packet(3, ctrl));  // unregistered link
+    CHECK(calls == 1);
+
+    // Inbound PROBE must be answered with PROBE_ACK and not hit the handler.
+    uint8_t probe_buf[multipath::COMMON_HEADER_SIZE] = {};
+    PacketSend probe{};
+    probe.common_header.version = multipath::PROTOCOL_VERSION;
+    probe.common_header.type = PacketType::PROBE;
+    probe.common_header.type_seq = 77;
+    probe.common_header.link_id = 0;
+    probe.common_header.session_id = 0x2468ACE0u;
+    probe.common_header.payload_length = 0;
+    CHECK(multipath::packet_encode(probe, probe_buf, sizeof(probe_buf)));
+    PacketView probe_view;
+    CHECK(multipath::packet_decode(probe_buf, sizeof(probe_buf), probe_view));
+    CHECK(lm.recv_packet(0, probe_view));
+    CHECK(calls == 1);
+
+    CHECK(t->sent.size() == 1);
+    const std::vector<uint8_t>& ack = t->sent.back();
+    CHECK(ack.size() == multipath::COMMON_HEADER_SIZE + multipath::PROBE_ACK_PAYLOAD_SIZE);
+    CommonHeader ack_h{};
+    CHECK(multipath::decode_common_header(ack.data(), ack.size(), ack_h));
+    CHECK(ack_h.type == PacketType::PROBE_ACK);
+    CHECK(ack_h.type_seq == 77);
+    CHECK(ack_h.link_id == 0);
+    CHECK(ack_h.session_id == 0x1357u);
+    CHECK(ack_h.payload_length == multipath::PROBE_ACK_PAYLOAD_SIZE);
+    uint32_t echoed = 0;
+    CHECK(multipath::read_uint32(ack.data() + multipath::COMMON_HEADER_SIZE, echoed));
+    CHECK(echoed == 0x2468ACE0u);
+
+    const LinkStatus st = status_of(lm, 0);
+    CHECK(st.state == LinkState::Down);
+    CHECK(st.probes_sent == 0);
+    CHECK(st.probes_lost == 0);
+    CHECK(st.acks_received == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -930,6 +1412,17 @@ int main() {
 
     section("7. Protocol over UDP");
     run("encode -> UDP send/recv -> decode", test_protocol_over_udp);
+
+    section("8. LinkManager probes, EWMA and link state (P2.5/P2.6)");
+    run("EWMA config validation", test_linkmanager_ewma_config_validation);
+    run("session id and send failure", test_linkmanager_session_and_send_failure);
+    run("PROBE_ACK match and RTT", test_linkmanager_probe_ack_and_rtt);
+    run("ACK rejections and duplicate_acks", test_linkmanager_ack_rejections);
+    run("peer restart resets statistics", test_linkmanager_peer_restart);
+    run("EWMA RTT/jitter update", test_linkmanager_ewma_update);
+    run("20-sample loss window", test_linkmanager_loss_window);
+    run("state thresholds and recovery", test_linkmanager_state_thresholds_and_recovery);
+    run("packet routing and PROBE reply", test_linkmanager_routing_and_probe_reply);
 
     std::printf("\n%d/%d checks passed\n", g_checks - g_failed, g_checks);
     return g_failed == 0 ? 0 : 1;
