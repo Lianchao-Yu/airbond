@@ -1029,33 +1029,87 @@ int child_linkmanager_exit_code(const ProbeConfig& cfg) {
 }
 
 void test_linkmanager_ewma_config_validation() {
-    ProbeConfig cfg = probe_cfg_ms(1, 10);
+    ProbeConfig cfg = probe_cfg_ms(100, 300);
     CHECK(child_linkmanager_exit_code(cfg) == 0);
 
-    cfg = probe_cfg_ms(1, 10);
+    cfg = probe_cfg_ms(100, 300);
     cfg.EWMA_alpha_rtt = std::numeric_limits<double>::quiet_NaN();
     CHECK(child_linkmanager_exit_code(cfg) == 1);
 
-    cfg = probe_cfg_ms(1, 10);
+    cfg = probe_cfg_ms(100, 300);
     cfg.EWMA_beta_diff = std::numeric_limits<double>::quiet_NaN();
     CHECK(child_linkmanager_exit_code(cfg) == 1);
 
-    cfg = probe_cfg_ms(1, 10);
+    cfg = probe_cfg_ms(100, 300);
     cfg.EWMA_alpha_rtt = 0.0;
     CHECK(child_linkmanager_exit_code(cfg) == 1);
 
-    cfg = probe_cfg_ms(1, 10);
+    cfg = probe_cfg_ms(100, 300);
     cfg.EWMA_beta_diff = 1.0001;
     CHECK(child_linkmanager_exit_code(cfg) == 1);
 
-    cfg = probe_cfg_ms(1, 10);
+    cfg = probe_cfg_ms(100, 300);
     cfg.EWMA_alpha_rtt = 1.0;
     cfg.EWMA_beta_diff = 1.0;
     CHECK(child_linkmanager_exit_code(cfg) == 0);
 }
 
+void test_linkmanager_threshold_config_validation() {
+    const ProbeConfig base = probe_cfg_ms(100, 300);
+    ProbeConfig cfg = base;
+
+    // Consecutive timeout thresholds: degrade >= 1 and down > degrade.
+    cfg = base;
+    cfg.degrade_on_consecutive_timeouts = 0;
+    CHECK(child_linkmanager_exit_code(cfg) == 1);
+    cfg = base;
+    cfg.degrade_on_consecutive_timeouts = 5;
+    cfg.down_on_consecutive_timeouts = 5;
+    CHECK(child_linkmanager_exit_code(cfg) == 1);
+
+    // Loss thresholds: all in [0, 1], recover < degrade < down, NaN rejected.
+    cfg = base;
+    cfg.recover_loss_rate = 0.2;
+    cfg.degrade_on_loss_rate = 0.2;
+    CHECK(child_linkmanager_exit_code(cfg) == 1);
+    cfg = base;
+    cfg.degrade_on_loss_rate = 0.7;
+    cfg.down_on_loss_rate = 0.6;
+    CHECK(child_linkmanager_exit_code(cfg) == 1);
+    cfg = base;
+    cfg.degrade_on_loss_rate = 1.2;
+    CHECK(child_linkmanager_exit_code(cfg) == 1);
+    cfg = base;
+    cfg.recover_loss_rate = std::numeric_limits<double>::quiet_NaN();
+    CHECK(child_linkmanager_exit_code(cfg) == 1);
+
+    // RTT thresholds: 0 < recover < degrade < probe_timeout_ms, NaN rejected.
+    cfg = base;
+    cfg.recover_on_rtt_ms = 200.0;
+    cfg.degrade_on_rtt_ms = 150.0;
+    CHECK(child_linkmanager_exit_code(cfg) == 1);
+    cfg = base;
+    cfg.degrade_on_rtt_ms = 300.0;  // must be strictly below timeout (300 ms)
+    CHECK(child_linkmanager_exit_code(cfg) == 1);
+    cfg = base;
+    cfg.degrade_on_rtt_ms = std::numeric_limits<double>::quiet_NaN();
+    CHECK(child_linkmanager_exit_code(cfg) == 1);
+
+    // Jitter thresholds: 0 <= recover < degrade, degrade > 0, NaN rejected.
+    cfg = base;
+    cfg.recover_on_jitter_ms = 30.0;
+    cfg.degrade_on_jitter_ms = 30.0;
+    CHECK(child_linkmanager_exit_code(cfg) == 1);
+    cfg = base;
+    cfg.degrade_on_jitter_ms = 0.0;
+    CHECK(child_linkmanager_exit_code(cfg) == 1);
+    cfg = base;
+    cfg.recover_on_jitter_ms = std::numeric_limits<double>::quiet_NaN();
+    CHECK(child_linkmanager_exit_code(cfg) == 1);
+}
+
 void test_linkmanager_session_and_send_failure() {
-    LinkManager auto_session(0, probe_cfg_ms(1, 10));
+    LinkManager auto_session(0, probe_cfg_ms(100, 300));
     CHECK(auto_session.session_id() != 0);
 
     LinkManager lm(0x1234u, probe_cfg_ms(1, 10000));
@@ -1225,8 +1279,12 @@ void test_linkmanager_ewma_update() {
 }
 
 void test_linkmanager_loss_window() {
-    // timeout == interval: a probe left unanswered for one tick expires.
-    LinkManager lm(0x5555u, probe_cfg_ms(1, 1));
+    // Short timeout (2 ms) so each 3 ms tick expires a probe; keep RTT
+    // thresholds valid for that short timeout so only loss triggers state.
+    ProbeConfig cfg = probe_cfg_ms(1, 2);
+    cfg.recover_on_rtt_ms = 1.2;
+    cfg.degrade_on_rtt_ms = 1.8;
+    LinkManager lm(0x5555u, cfg);
     FakeTransport* t = add_fake_link(lm, 0);
 
     // 21 timer ticks: first sends a probe, next 20 expire it -> 20 losses.
@@ -1274,7 +1332,9 @@ void test_linkmanager_loss_window() {
 }
 
 void test_linkmanager_state_thresholds_and_recovery() {
-    ProbeConfig cfg = probe_cfg_ms(1, 1);  // default thresholds: 3 / 5
+    ProbeConfig cfg = probe_cfg_ms(1, 2);  // default consecutive thresholds: 3 / 5
+    cfg.recover_on_rtt_ms = 1.2;
+    cfg.degrade_on_rtt_ms = 1.8;
     LinkManager lm(0x7777u, cfg);
     FakeTransport* t = add_fake_link(lm, 0);
 
@@ -1490,6 +1550,7 @@ int main() {
 
     section("8. LinkManager probes, EWMA and link state (P2.5/P2.6)");
     run("EWMA config validation", test_linkmanager_ewma_config_validation);
+    run("threshold config validation", test_linkmanager_threshold_config_validation);
     run("session id and send failure", test_linkmanager_session_and_send_failure);
     run("PROBE_ACK match and RTT", test_linkmanager_probe_ack_and_rtt);
     run("ACK rejections and duplicate_acks", test_linkmanager_ack_rejections);

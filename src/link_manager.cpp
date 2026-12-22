@@ -74,6 +74,43 @@ namespace multipath
             std::exit(EXIT_FAILURE);
         }
 
+        if (cfg_.degrade_on_consecutive_timeouts == 0 ||
+            cfg_.down_on_consecutive_timeouts <= cfg_.degrade_on_consecutive_timeouts)
+        {
+            std::fprintf(stderr, "Invalid probe config: consecutive timeout thresholds\n");
+            std::exit(EXIT_FAILURE);
+        }
+
+        // Negated range/ordering checks also reject NaN values.
+        if (!(cfg_.recover_loss_rate >= 0.0 && cfg_.recover_loss_rate <= 1.0) ||
+            !(cfg_.degrade_on_loss_rate >= 0.0 && cfg_.degrade_on_loss_rate <= 1.0) ||
+            !(cfg_.down_on_loss_rate >= 0.0 && cfg_.down_on_loss_rate <= 1.0) ||
+            !(cfg_.recover_loss_rate < cfg_.degrade_on_loss_rate &&
+              cfg_.degrade_on_loss_rate < cfg_.down_on_loss_rate))
+        {
+            std::fprintf(stderr, "Invalid probe config: loss-rate thresholds\n");
+            std::exit(EXIT_FAILURE);
+        }
+
+        const double probe_timeout_ms =
+            static_cast<double>(cfg_.probe_timeout_ns) / 1'000'000.0;
+        if (!(cfg_.recover_on_rtt_ms > 0.0 &&
+              cfg_.recover_on_rtt_ms < cfg_.degrade_on_rtt_ms) ||
+            !(cfg_.degrade_on_rtt_ms > 0.0 &&
+              cfg_.degrade_on_rtt_ms < probe_timeout_ms))
+        {
+            std::fprintf(stderr, "Invalid probe config: RTT thresholds\n");
+            std::exit(EXIT_FAILURE);
+        }
+
+        if (!(cfg_.recover_on_jitter_ms >= 0.0 &&
+              cfg_.recover_on_jitter_ms < cfg_.degrade_on_jitter_ms) ||
+            !(cfg_.degrade_on_jitter_ms > 0.0))
+        {
+            std::fprintf(stderr, "Invalid probe config: jitter thresholds\n");
+            std::exit(EXIT_FAILURE);
+        }
+
         // 4. Configure the timerfd to fire every probe_interval_ns.
         if (!timer_.set_relative(cfg_.probe_interval_ns, cfg_.probe_interval_ns))
         {
@@ -333,7 +370,7 @@ namespace multipath
         if (!read_uint32(packet.payload, echo_sessionid))
             return true;
 
-        //Local device restart, drop the old packet.
+        // Local device restart, drop the old packet.
         if (echo_sessionid != session_id_ || packet.common_header.session_id == 0)
             return true;
 
@@ -351,15 +388,16 @@ namespace multipath
         // If Peer node restart. Clear all previous status.
         const auto sent_at = sent_probe->sent_at;
         if (links_[link_id].has_peer && (packet.common_header.session_id != links_[link_id].peer_session_id))
-        {   
+        {
             LinkStatus newStatus{};
-            links_[link_id].pending.clear();            
+            links_[link_id].pending.clear();
             links_[link_id].status = newStatus;
             links_[link_id].status.probes_sent = 1;
             links_[link_id].loss_window.clear();
         }
-        //else, successfully receving the ack probe!
-        else links_[link_id].pending.erase(sent_probe); 
+        // else, successfully receving the ack probe!
+        else
+            links_[link_id].pending.erase(sent_probe);
 
         update_status(link_id, sent_at);
         loss_window_update(link_id, false); // update loss window
@@ -371,13 +409,13 @@ namespace multipath
         links_[link_id].has_peer = true;
 
         // Re-evaluate link state == Active/Degraded/Down
-        update_link_state(link_id);               
+        update_link_state(link_id);
         return true;
     }
 
     bool LinkManager::update_status(uint8_t link_id, Clock::time_point sent_at) // update rtt, jitter, etc
     {
-        auto now = Clock::now(); // record the time when received the acks probe
+        auto now = Clock::now();                                                                    // record the time when received the acks probe
         const double sample_rtt = std::chrono::duration<double, std::milli>(now - sent_at).count(); // calculate rtt
         // links_[link_id].pending.erase(sent_probe);
         if (links_[link_id].status.acks_received == 0)

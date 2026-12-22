@@ -137,6 +137,12 @@ ProbeConfig make_prober_cfg(const Args& args) {
     ProbeConfig cfg;
     cfg.probe_interval_ns = static_cast<uint64_t>(args.interval_ms) * 1'000'000ULL;
     cfg.probe_timeout_ns = cfg.probe_interval_ns * 3;
+    // Keep the RTT thresholds below probe_timeout_ms even for small intervals.
+    const double timeout_ms = static_cast<double>(cfg.probe_timeout_ns) / 1'000'000.0;
+    if (!(cfg.degrade_on_rtt_ms < timeout_ms)) {
+        cfg.degrade_on_rtt_ms = timeout_ms * 0.5;
+        cfg.recover_on_rtt_ms = timeout_ms * 0.25;
+    }
     return cfg;
 }
 
