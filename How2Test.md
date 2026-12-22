@@ -72,7 +72,7 @@ ctest --test-dir build --output-on-failure
 ./build/bin/multipath_tests | sed -n '/8\. LinkManager/,$p'
 ```
 
-预期：`ctest` 1/1 Passed，`1202/1202 checks passed`。
+预期：`ctest` 1/1 Passed，`1214/1214 checks passed`。
 
 ## 2. 本机 netem 状态验证（可选）
 
@@ -136,6 +136,7 @@ WSL 能看到两块网卡地址时（本机 WSL `ifconfig`：`eth0 = 10.83.222.2
 **Pi 端（responder 分别绑定 eth0 / wlan0 的 9600）：**
 
 ```bash
+# responder 的 --links 格式：iface=本地绑定IP（Pi 自己的两个地址）
 ./build/bin/link_manager_demo --role responder \
   --links "eth0=10.77.0.1,wlan0=10.83.222.164" \
   --port 9600 --seconds 60
@@ -146,6 +147,8 @@ WSL 能看到两块网卡地址时（本机 WSL `ifconfig`：`eth0 = 10.83.222.2
 **WSL 端（prober 同时发两路）：**
 
 ```bash
+# prober 的 --links 格式：label=对端目标IP（填 Pi 的地址；label 仅显示用）
+# WSL 本地源地址不用填，由路由自动选择（eth1=10.77.0.2 / eth0=10.83.222.238）
 ./build/bin/link_manager_demo --role prober \
   --links "eth0=10.77.0.1,wlan0=10.83.222.164" \
   --port 9600 --seconds 10
@@ -164,7 +167,7 @@ t=0.10 link=1(wlan0) state=Active sent=1 acks=1 lost=0 loss=0.00 ...
 
 说明：
 
-- responder 的 `--links` 是 `iface=本地IP`，`iface` 用于 `SO_BINDTODEVICE`（权限不足时加 `sudo`，`-` 表示跳过绑定）；prober 的 `--links` 是 `label=对端IP`，`label` 仅用于显示，源地址由路由选择。
+- 两端命令行里写的都是 **Pi 的两个地址**：responder 用来本地绑定（`iface=本地IP`，`iface` 用于 `SO_BINDTODEVICE`，权限不足时加 `sudo`，`-` 表示跳过绑定）；prober 用来指定探测目标（`label=对端IP`，`label` 仅用于显示）。WSL 自己的地址 `10.77.0.2` / `10.83.222.238` 不写进 `--links`，由路由自动选择源网卡。
 - WSL 需要有到 `10.77.0.0/24` 的路由（本机 `eth1=10.77.0.2` 即为直连口，`ip route` 可确认）；若没有，eth0 那条会停在 Down。
 - Pi 端可另开终端 `sudo tcpdump -ni any 'udp port 9600'` 确认请求/ACK 分别从 eth0 和 wlan0 收发。
 - 先起 responder 再跑 prober；同一端口重复启动第二个 responder 会报

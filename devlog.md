@@ -2,7 +2,7 @@
 
 ## Status
 
-Phase: **P2 complete** — P2.1–P2.6 + P2.8 done (P2.7 deferred to P5); 1202 checks pass.
+Phase: **P2 complete** — P2.1–P2.6 + P2.8 done (P2.7 deferred to P5); 1214 checks pass.
 Last commit: `92d49b0 feat(P2.6): support multi-link probing in link_manager_demo`
 
 ## 2026-12-12
@@ -99,7 +99,7 @@ Last commit: `92d49b0 feat(P2.6): support multi-link probing in link_manager_dem
 | Item | Result |
 |---|---|
 | P2.6 state quality | Loss-rate/RTT/jitter thresholds + `kMinLossSamples(10)` + recovery hysteresis; `Down -> Degraded -> Active` verified |
-| LinkManager tests | `tests/unit1.cpp` section 8 (10 cases incl. EWMA validation, ACK rejections, peer restart, loss window, state thresholds, RTT/jitter) → 1202/1202 checks, ctest 1/1, ASan/UBSan clean |
+| LinkManager tests | `tests/unit1.cpp` section 8 (11 cases incl. EWMA/threshold config validation, ACK rejections, peer restart, loss window, state thresholds, RTT/jitter) → 1214/1214 checks, ctest 1/1, ASan/UBSan clean |
 | Local netem | lo `loss:25%` → Degraded, `loss:50%` → Down; temporary 30% loss recovers to Active ~2.5 s after clearing |
 | Pi ↔ WSL dual-link | eth0 96/96 (1.25–1.33 ms), wlan0 96/96 (10.25–14.45 ms), both Active 0% loss |
 | P2.8 failover | Active disconnect PC Wi-Fi ~10s: eth0 stayed Active 188/188 loss 0%; wlan0 Degraded → Down → after reconnect Degraded → Active once loss/jitter thresholds met |
