@@ -73,6 +73,13 @@ public:
     /// @note Call before run().
     bool add_link(uint8_t link_id, std::unique_ptr<Transport> transport);
 
+    /// @brief Remove a registered link and release its transport.
+    /// @param link_id Link ID in [0, MAX_LINKS); slot must be registered.
+    /// @return true on success; false otherwise (errno = EINVAL if invalid/unregistered).
+    /// @note Removes the transport fd from epoll, closes the transport and resets
+    ///       all per-link state so the slot can be added again.
+    bool remove_link(uint8_t link_id);
+
     /// @brief Send one upper-layer packet on a registered link.
     /// @param link_id Destination link ID.
     /// @param packet Packet to encode/send; pointers need only remain valid during the call.
@@ -80,9 +87,14 @@ public:
     /// @note Zero dynamic allocation; no pointer from @p packet is retained after return.
     bool send_packet(uint8_t link_id, const PacketSend& packet);
 
-    /// @brief Install or clear the callback for non-probe received packets.
-    /// @param handler New callback; pass an empty handler to clear the old one.
-    /// @note Runs synchronously on the event-loop thread; keep it short and non-blocking.
+  
+    /**
+     * @brief Registers the callback invoked on packet arrival.
+     * Non-static member functions must be wrapped in a lambda capturing the target
+     * object (e.g., @c [this] or @c [&ctrl]). Captured objects must outlive the
+     * receive loop, or the handler must be cleared first.
+     * @param handler Callback to invoke, or empty to clear.
+     */
     void set_packet_handler(PacketHandler handler);
 
     /// @brief Dispatch a decoded packet received on a link (exposed for tests).
@@ -124,6 +136,16 @@ public:
     void stop() { running_ = false; }
 
     uint32_t session_id() const noexcept { return session_id_; }
+    uint32_t peer_session_id(uint8_t link_id);
+
+    /// @brief Get the current health state of a registered link.
+    /// @param link_id Link ID in [0, MAX_LINKS); slot must be registered.
+    /// @param out Receives the link state on success; unchanged on failure.
+    /// @return true on success; false if @p link_id is invalid/unregistered
+    ///         (errno = EINVAL).
+    bool get_link_state(uint8_t link_id, LinkState& out) const noexcept;
+    
+
 
 private:
     using Clock = std::chrono::steady_clock;

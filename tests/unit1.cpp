@@ -10,8 +10,10 @@
 // Framework-free: a failing CHECK prints its line, run() prints one line per
 // test, and main() returns non-zero if anything failed (so ctest sees it).
 
+#include "linkmanager/dedup_window.hpp"
 #include "linkmanager/link_manager.hpp"
 #include "protocal/protocal.hpp"
+#include "traffic/control_engine.hpp"
 #include "transport/transport.hpp"
 #include "transport/udp_transport.hpp"
 
@@ -31,6 +33,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#include <string>
 #include <thread>
 #include <unistd.h>
 #include <utility>
@@ -38,6 +41,9 @@
 
 namespace {
 
+using multipath::ControlEngine;
+using multipath::DedupWindow;
+using multipath::HandleCtrlData;
 using multipath::CommonHeader;
 using multipath::FecHeader;
 using multipath::LinkManager;
@@ -1507,6 +1513,1183 @@ void test_linkmanager_routing_and_probe_reply() {
     CHECK(st.acks_received == 0);
 }
 
+void test_linkmanager_remove_link_and_get_state() {
+    LinkManager lm(0x1234u, probe_cfg_ms(1, 10000));
+
+    // Validation failures return false, EINVAL, and leave `out` unchanged.
+    LinkState state = LinkState::Degraded;
+    errno = 0;
+    CHECK(!lm.get_link_state(0, state)); // valid index, unregistered
+    CHECK(errno == EINVAL);
+    CHECK(state == LinkState::Degraded);
+    errno = 0;
+    CHECK(!lm.get_link_state(static_cast<uint8_t>(multipath::MAX_LINKS), state));
+    CHECK(errno == EINVAL);
+    CHECK(state == LinkState::Degraded);
+    errno = 0;
+    CHECK(!lm.get_link_state(255, state));
+    CHECK(errno == EINVAL);
+    CHECK(state == LinkState::Degraded);
+
+    CHECK(!lm.remove_link(0));
+    CHECK(errno == EINVAL);
+    errno = 0;
+    CHECK(!lm.remove_link(static_cast<uint8_t>(multipath::MAX_LINKS)));
+    CHECK(errno == EINVAL);
+
+    FakeTransport* t1 = add_fake_link(lm, 1);
+    errno = 0;
+    CHECK(lm.get_link_state(1, state));
+    CHECK(errno == 0);
+    CHECK(state == LinkState::Down);
+    CHECK(lm.peer_session_id(static_cast<uint8_t>(multipath::MAX_LINKS)) == 0);
+    CHECK(lm.peer_session_id(255) == 0);
+
+    sleep_tick(1);
+    lm.on_timer();
+    send_probe_ack(lm, last_probe_seq(*t1), 1, 0xAAAAu, 0x1234u);
+    CHECK(lm.get_link_state(1, state));
+    CHECK(state == LinkState::Active);
+    CHECK(lm.peer_session_id(1) == 0xAAAAu);
+
+    // Remove an active link: fd is removed from epoll, state is reset, slot frees.
+    CHECK(lm.remove_link(1));
+    errno = 0;
+    state = LinkState::Active;
+    CHECK(!lm.get_link_state(1, state));
+    CHECK(errno == EINVAL);
+    CHECK(state == LinkState::Active); // unchanged on failure
+    LinkStatus removed_status{};
+    CHECK(!lm.get_link_status(1, removed_status));
+    PacketSend dummy{};
+    CHECK(!lm.send_packet(1, dummy));
+    CHECK(lm.peer_session_id(1) == 0);
+    errno = 0;
+    CHECK(!lm.remove_link(1));
+    CHECK(errno == EINVAL);
+
+    // The same slot can be registered again with fresh default state.
+    FakeTransport* t1b = add_fake_link(lm, 1);
+    (void)t1b;
+    errno = 0;
+    state = LinkState::Degraded;
+    CHECK(lm.get_link_state(1, state));
+    CHECK(errno == 0);
+    CHECK(state == LinkState::Down);
+    LinkStatus readded{};
+    CHECK(lm.get_link_status(1, readded));
+    CHECK(readded.state == LinkState::Down);
+    CHECK(readded.probes_sent == 0);
+    CHECK(readded.acks_received == 0);
+    CHECK(readded.probes_lost == 0);
+    CHECK(lm.peer_session_id(1) == 0);
+
+    // Removing one link must not disturb another registered link.
+    FakeTransport* t0 = add_fake_link(lm, 0);
+    sleep_tick(1);
+    lm.on_timer();
+    send_probe_ack(lm, last_probe_seq(*t0), 0, 0xBBBBu, 0x1234u);
+    CHECK(lm.get_link_state(0, state));
+    CHECK(state == LinkState::Active);
+    CHECK(lm.remove_link(0));
+    errno = 0;
+    state = LinkState::Active;
+    CHECK(!lm.get_link_state(0, state));
+    CHECK(errno == EINVAL);
+    CHECK(state == LinkState::Active);
+    errno = 0;
+    CHECK(lm.get_link_state(1, state));
+    CHECK(errno == 0);
+    CHECK(state == LinkState::Down);
+    CHECK(lm.remove_link(1));
+    CHECK(!lm.remove_link(1));
+}
+
+// ================================================================ 9. DedupWindow (P3 control dedup)
+
+static_assert(noexcept(std::declval<DedupWindow&>().accept(0u)),
+              "DedupWindow::accept() must be noexcept");
+static_assert(noexcept(std::declval<const DedupWindow&>().max_seq()),
+              "DedupWindow::max_seq() must be noexcept");
+
+void test_dedup_initial_state_and_reset() {
+    DedupWindow w;
+    CHECK(w.max_seq() == 0);
+
+    // Empty window is a sentinel (bitmap == 0), so the first seq is always
+    // accepted, including seq 0 (the same value as the default max_seq) and
+    // the top of the uint32 range.
+    CHECK(w.accept(0));
+    CHECK(w.max_seq() == 0);
+    CHECK(!w.accept(0));
+
+    DedupWindow high;
+    CHECK(high.accept(0xFFFFFFFFu));
+    CHECK(high.max_seq() == 0xFFFFFFFFu);
+    CHECK(!high.accept(0xFFFFFFFFu));
+
+    DedupWindow fresh;
+    CHECK(fresh.accept(42));
+    CHECK(fresh.max_seq() == 42);
+
+    // reset() returns to the empty sentinel: max_seq clears and old state is
+    // forgotten, so the same sequence is accepted again.
+    CHECK(fresh.accept(41));
+    fresh.reset();
+    CHECK(fresh.max_seq() == 0);
+    CHECK(fresh.accept(41));
+    CHECK(!fresh.accept(41));
+    CHECK(fresh.max_seq() == 41);
+
+    // Repeated reset() is idempotent and the next first accept can be any seq.
+    fresh.reset();
+    fresh.reset();
+    CHECK(fresh.max_seq() == 0);
+    CHECK(fresh.accept(0));
+    CHECK(fresh.max_seq() == 0);
+    CHECK(!fresh.accept(0));
+
+    DedupWindow unused;
+    unused.reset();
+    CHECK(unused.max_seq() == 0);
+    CHECK(unused.accept(0xFFFFFFFFu));
+    CHECK(unused.max_seq() == 0xFFFFFFFFu);
+}
+
+void test_dedup_duplicates_and_monotonic_advance() {
+    DedupWindow w;
+    CHECK(w.accept(100));
+    CHECK(w.max_seq() == 100);
+    CHECK(!w.accept(100));
+    CHECK(!w.accept(100));
+    CHECK(w.max_seq() == 100);
+
+    // Every next sequential seq is new and advances max_seq.
+    for (uint32_t seq = 101; seq <= 164; ++seq) {
+        CHECK(w.accept(seq));
+        CHECK(w.max_seq() == seq);
+        CHECK(!w.accept(seq));
+    }
+
+    // Window now covers [101, 164]; 101 is the oldest in-window entry
+    // (offset 63) and 100 is both seen and 64 behind.
+    CHECK(!w.accept(100));
+    CHECK(!w.accept(101));
+    CHECK(w.max_seq() == 164);
+
+    // Two instances do not share state.
+    DedupWindow a;
+    DedupWindow b;
+    CHECK(a.accept(7));
+    CHECK(b.max_seq() == 0);
+    CHECK(b.accept(7));
+    CHECK(!a.accept(7));
+    CHECK(!b.accept(7));
+}
+
+void test_dedup_backward_window_offsets() {
+    // Offsets 1..63 behind max are inside the window: first copy accepted,
+    // duplicates rejected, and max_seq never moves backward.
+    for (uint32_t offset = 1; offset <= 63; ++offset) {
+        DedupWindow w;
+        CHECK(w.accept(1000));
+        const uint32_t seq = 1000u - offset;
+        CHECK(w.accept(seq));
+        CHECK(w.max_seq() == 1000);
+        CHECK(!w.accept(seq));
+        CHECK(!w.accept(1000));
+        CHECK(w.max_seq() == 1000);
+    }
+
+    // Offset 64 and beyond is outside the window: rejected without changing
+    // state or marking any in-window bit.
+    DedupWindow w;
+    CHECK(w.accept(1000));
+    CHECK(!w.accept(1000u - 64u));
+    CHECK(!w.accept(1000u - 65u));
+    CHECK(!w.accept(0));
+    CHECK(w.max_seq() == 1000);
+    CHECK(w.accept(1000u - 63u));
+    CHECK(!w.accept(1000u - 63u));
+    CHECK(!w.accept(1000u - 64u));
+    CHECK(w.max_seq() == 1000);
+}
+
+void test_dedup_forward_jump_offsets() {
+    // Forward jumps of 1..63 shift the bitmap and set only the new top bit.
+    for (uint32_t jump = 1; jump <= 63; ++jump) {
+        DedupWindow w;
+        CHECK(w.accept(1000));
+        const uint32_t next = 1000u + jump;
+        CHECK(w.accept(next));
+        CHECK(w.max_seq() == next);
+        CHECK(!w.accept(next));        // duplicate of the new max
+        CHECK(!w.accept(1000));        // old max stays tracked at offset jump
+        const bool offset1_unseen = (jump > 1);
+        CHECK(w.accept(next - 1u) == offset1_unseen);
+        CHECK(!w.accept(next - 1u));
+        CHECK(w.max_seq() == next);
+    }
+
+    // Shifting by 62 moves a previously seen bit 1 (offset 1) to bit 63, so
+    // that old sequence is still known at exactly the window boundary.
+    DedupWindow shift_in;
+    CHECK(shift_in.accept(1000));
+    CHECK(shift_in.accept(999));
+    CHECK(shift_in.accept(1062));  // diff 62
+    CHECK(shift_in.max_seq() == 1062);
+    CHECK(!shift_in.accept(999));  // now offset 63, still seen
+    CHECK(!shift_in.accept(1000)); // offset 62, seen
+    CHECK(shift_in.accept(1061));  // offset 1, unseen
+    CHECK(!shift_in.accept(1061));
+
+    // Shifting by 63 moves bit 1 to bit 64, which falls out of the 64-bit
+    // bitmap; offset 1 of the new window must still read as unseen.
+    DedupWindow shift_out;
+    CHECK(shift_out.accept(1000));
+    CHECK(shift_out.accept(999));
+    CHECK(shift_out.accept(1063));  // diff 63
+    CHECK(shift_out.max_seq() == 1063);
+    CHECK(!shift_out.accept(1000)); // old max at offset 63, still seen
+    CHECK(shift_out.accept(1062));  // offset 1 must be free
+    CHECK(!shift_out.accept(1062));
+    CHECK(!shift_out.accept(999));  // offset 64, out of window
+}
+
+void test_dedup_forward_jump_window_reset() {
+    const uint32_t jumps[] = {64u, 65u, 1000u, 0x7FFFFFFFu};
+    for (uint32_t jump : jumps) {
+        DedupWindow w;
+        CHECK(w.accept(1000));
+        CHECK(w.accept(999));  // set bit 1 so a stale bitmap can be detected
+        const uint32_t next = 1000u + jump;
+        CHECK(w.accept(next));
+        CHECK(w.max_seq() == next);
+        CHECK(!w.accept(next));        // new max recorded
+        CHECK(!w.accept(1000));        // old max is outside the new window
+        CHECK(!w.accept(999));         // old history is outside
+        CHECK(w.accept(next - 1u));    // stale bit 1 must have been cleared
+        CHECK(!w.accept(next - 1u));
+        CHECK(w.accept(next - 63u));   // farthest in-window unseen slot
+        CHECK(!w.accept(next - 63u));
+        CHECK(!w.accept(next - 64u));  // first out-of-window slot
+        CHECK(w.max_seq() == next);
+    }
+}
+
+void test_dedup_full_window_and_sliding_expiry() {
+    DedupWindow full;
+    CHECK(full.accept(1000));
+    for (uint32_t offset = 1; offset <= 63; ++offset) {
+        CHECK(full.accept(1000u - offset));
+    }
+    CHECK(full.max_seq() == 1000);
+
+    // All 64 slots are marked; every replay is rejected.
+    for (uint32_t offset = 0; offset <= 63; ++offset) {
+        CHECK(!full.accept(1000u - offset));
+    }
+    CHECK(!full.accept(1000u - 64u));
+    CHECK(full.max_seq() == 1000);
+
+    // Advancing by one slides the window to [938, 1001]: old seq 937 falls out
+    // and every one of the 64 in-window sequences remains known.
+    CHECK(full.accept(1001));
+    CHECK(full.max_seq() == 1001);
+    for (uint32_t seq = 938; seq <= 1001; ++seq) {
+        CHECK(!full.accept(seq));
+    }
+    CHECK(!full.accept(937));
+
+    // Partial fill then shift by 63 exposes unseen holes in the new window.
+    DedupWindow partial;
+    CHECK(partial.accept(1000));
+    CHECK(partial.accept(990));   // offset 10, seen
+    CHECK(partial.accept(1063));  // diff 63 -> window [1000, 1063]
+    CHECK(partial.max_seq() == 1063);
+    CHECK(!partial.accept(1000)); // old max still visible at offset 63
+    CHECK(partial.accept(1062));  // offset 1, unseen
+    CHECK(!partial.accept(1062));
+    CHECK(partial.accept(1001));  // offset 62, unseen
+    CHECK(!partial.accept(1001));
+    CHECK(!partial.accept(990));  // offset 73, outside
+    CHECK(!partial.accept(999));  // offset 64, outside
+}
+
+void test_dedup_sequence_wrap() {
+    DedupWindow w;
+    CHECK(w.accept(0xFFFFFFFFu));
+    CHECK(w.accept(0));  // diff +1 across wrap
+    CHECK(w.max_seq() == 0);
+    CHECK(w.accept(1));
+    CHECK(w.max_seq() == 1);
+    CHECK(!w.accept(0));           // seen, offset 1
+    CHECK(!w.accept(0xFFFFFFFFu)); // seen, offset 2 across wrap
+    CHECK(!w.accept(1));
+    CHECK(w.accept(0xFFFFFFFEu));  // unseen, offset 3 across wrap
+    CHECK(!w.accept(0xFFFFFFFEu));
+    CHECK(w.max_seq() == 1);
+
+    // Backward offsets across 0 use modular arithmetic: 1..63 accepted, 64+ rejected.
+    for (uint32_t offset = 1; offset <= 63; ++offset) {
+        DedupWindow b;
+        CHECK(b.accept(0));
+        const uint32_t seq = static_cast<uint32_t>(0u - offset);
+        CHECK(b.accept(seq));
+        CHECK(b.max_seq() == 0);
+        CHECK(!b.accept(seq));
+    }
+    DedupWindow outside;
+    CHECK(outside.accept(0));
+    CHECK(!outside.accept(0u - 64u));
+    CHECK(!outside.accept(0u - 1000u));
+    CHECK(outside.accept(0u - 63u));
+
+    // Forward jump of 63 across wrap: old max stays at offset 63, offset 1 is free.
+    DedupWindow jump63;
+    const uint32_t old_max = 0xFFFFFFF5u;  // UINT32_MAX - 10
+    const uint32_t new_max = old_max + 63u; // wraps to 0x34
+    CHECK(jump63.accept(old_max));
+    CHECK(jump63.accept(new_max));
+    CHECK(jump63.max_seq() == new_max);
+    CHECK(new_max == 52u);
+    CHECK(!jump63.accept(old_max));      // offset 63 across wrap
+    CHECK(jump63.accept(new_max - 1u));  // offset 1, unseen
+    CHECK(!jump63.accept(new_max - 1u));
+    CHECK(!jump63.accept(new_max - 64u)); // one before old max, outside
+
+    // Forward jump of exactly 64 across wrap resets the window.
+    DedupWindow jump64;
+    const uint32_t old64 = 0xFFFFFFF0u;
+    const uint32_t new64 = old64 + 64u;  // wraps to 0x30
+    CHECK(jump64.accept(old64));
+    CHECK(jump64.accept(new64));
+    CHECK(jump64.max_seq() == new64);
+    CHECK(new64 == 48u);
+    CHECK(!jump64.accept(old64));         // exactly 64 behind -> outside
+    CHECK(!jump64.accept(new64 - 64u));
+    CHECK(jump64.accept(new64 - 63u));    // farthest in-window slot, unseen
+    CHECK(!jump64.accept(new64 - 63u));
+}
+
+void test_dedup_half_range_boundary() {
+    // With the int32_t modular difference used by accept(), differences in
+    // [1, 2^31 - 1] are forward and 2^31 aliases to INT32_MIN (backward branch,
+    // whose unsigned distance is 2^31 >= 64, so it is rejected).
+    DedupWindow fwd;
+    CHECK(fwd.accept(0));
+    CHECK(fwd.accept(0x7FFFFFFFu));  // diff = INT32_MAX, huge forward reset
+    CHECK(fwd.max_seq() == 0x7FFFFFFFu);
+
+    DedupWindow half;
+    CHECK(half.accept(0));
+    CHECK(!half.accept(0x80000000u)); // diff = INT32_MIN -> backward, rejected
+    CHECK(half.max_seq() == 0);
+
+    DedupWindow past_half;
+    CHECK(past_half.accept(0));
+    CHECK(!past_half.accept(0x80000001u)); // backward, distance > 64
+    CHECK(past_half.max_seq() == 0);
+
+    DedupWindow fwd_from_max;
+    CHECK(fwd_from_max.accept(0xFFFFFFFFu));
+    CHECK(fwd_from_max.accept(0x7FFFFFFEu)); // diff = +INT32_MAX across wrap
+    CHECK(fwd_from_max.max_seq() == 0x7FFFFFFEu);
+
+    DedupWindow half_from_max;
+    CHECK(half_from_max.accept(0xFFFFFFFFu));
+    CHECK(!half_from_max.accept(0x7FFFFFFFu)); // diff = INT32_MIN
+    CHECK(half_from_max.max_seq() == 0xFFFFFFFFu);
+
+    DedupWindow beyond_half_from_max;
+    CHECK(beyond_half_from_max.accept(0xFFFFFFFFu));
+    CHECK(!beyond_half_from_max.accept(0x80000000u)); // negative modular diff
+    CHECK(beyond_half_from_max.max_seq() == 0xFFFFFFFFu);
+}
+
+void test_dedup_reference_model() {
+    // Independent model of the documented semantics: a 64-entry window
+    // [max_seq - 63, max_seq], any forward seq accepted, backward seq accepted
+    // once only when within 63 behind max.
+    struct Model {
+        bool empty = true;
+        uint32_t max_seq = 0;
+        std::vector<uint32_t> seen;
+
+        bool accept(uint32_t seq) {
+            if (empty) {
+                empty = false;
+                max_seq = seq;
+                seen.clear();
+                seen.push_back(seq);
+                return true;
+            }
+            const int32_t diff = static_cast<int32_t>(seq - max_seq);
+            if (diff > 0) {
+                max_seq = seq;
+                std::vector<uint32_t> kept;
+                kept.reserve(seen.size() + 1);
+                for (uint32_t s : seen) {
+                    if (max_seq - s < 64) kept.push_back(s);
+                }
+                kept.push_back(seq);
+                seen.swap(kept);
+                return true;
+            }
+            if (max_seq - seq >= 64) return false;
+            for (uint32_t s : seen) {
+                if (s == seq) return false;
+            }
+            seen.push_back(seq);
+            return true;
+        }
+
+        void reset() {
+            empty = true;
+            max_seq = 0;
+            seen.clear();
+        }
+    };
+
+    DedupWindow w;
+    Model model;
+    uint32_t rng = 0x12345678u;
+    auto next_u32 = [&rng]() {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        return rng;
+    };
+
+    const uint32_t deltas[] = {0u, 1u, 2u, 62u, 63u, 64u, 65u,
+                               0x7FFFFFFEu, 0x7FFFFFFFu,
+                               0x80000000u, 0x80000001u, 0xFFFFFFFFu};
+    const uint32_t edges[] = {0u, 1u, 2u, 0x7FFFFFFEu, 0x7FFFFFFFu,
+                              0x80000000u, 0x80000001u,
+                              0xFFFFFFFEu, 0xFFFFFFFFu};
+
+    for (int step = 0; step < 3000; ++step) {
+        const uint32_t r = next_u32();
+        if ((r & 7u) == 0) {
+            w.reset();
+            model.reset();
+            CHECK(w.max_seq() == 0);
+            CHECK(model.max_seq == 0);
+            continue;
+        }
+
+        const uint32_t d = next_u32();
+        const uint32_t kind = (r >> 3) & 3u;
+        uint32_t seq = 0;
+        if (kind == 0) {
+            // Around the window boundary: max +/- 100, including duplicate 0.
+            seq = model.max_seq + (d % 201u) - 100u;
+        } else if (kind == 1) {
+            // Exact modular deltas around 0, 63, 64 and the half-range split.
+            seq = model.max_seq + deltas[d % (sizeof(deltas) / sizeof(deltas[0]))];
+        } else if (kind == 2) {
+            // Absolute edge values of the uint32 range.
+            seq = edges[d % (sizeof(edges) / sizeof(edges[0]))];
+        } else {
+            // Uniform random sequence (mostly huge forward/backward jumps).
+            seq = d;
+        }
+
+        const bool expected = model.accept(seq);
+        CHECK(w.accept(seq) == expected);
+        CHECK(w.max_seq() == model.max_seq);
+    }
+}
+
+// ================================================================ 10. ControlEngine::on_recv_ctrl (P3)
+
+constexpr uint32_t kCtrlTestLocalSession = 0x1234u;
+
+PacketView make_ctrl_view(uint32_t session_id, uint32_t type_seq,
+                          const uint8_t* payload, uint16_t payload_length,
+                          PacketType type = PacketType::CTRL,
+                          uint8_t link_id = 0) {
+    PacketView packet{};
+    packet.common_header.version = multipath::PROTOCOL_VERSION;
+    packet.common_header.type = type;
+    packet.common_header.type_seq = type_seq;
+    packet.common_header.link_id = link_id;
+    packet.common_header.session_id = session_id;
+    packet.common_header.payload_length = payload_length;
+    packet.payload = payload;
+    return packet;
+}
+
+void send_ctrl_payload(ControlEngine& ctrl, uint32_t session_id, uint32_t seq,
+                       const std::string& payload, uint8_t link_id = 0) {
+    const uint8_t* data = payload.empty()
+                              ? nullptr
+                              : reinterpret_cast<const uint8_t*>(payload.data());
+    const PacketView view = make_ctrl_view(
+        session_id, seq, data, static_cast<uint16_t>(payload.size()),
+        PacketType::CTRL, link_id);
+    ctrl.on_recv_ctrl(link_id, view);
+}
+
+// Drive a real LinkManager through PROBE -> PROBE_ACK so peer_session_id(link_id)
+// transitions exactly as it does in production (0 -> known -> restarted).
+void confirm_peer_session(LinkManager& lm, FakeTransport& transport,
+                          uint8_t link_id, uint32_t peer_session_id) {
+    sleep_tick(1);
+    lm.on_timer();
+    send_probe_ack(lm, last_probe_seq(transport), link_id,
+                   peer_session_id, kCtrlTestLocalSession);
+    CHECK(lm.peer_session_id(link_id) == peer_session_id);
+}
+
+struct CtrlEnv {
+    LinkManager lm;
+    FakeTransport* transport;
+    std::vector<std::string> delivered;
+    ControlEngine ctrl;
+
+    explicit CtrlEnv(bool with_deliver = true)
+        : lm(kCtrlTestLocalSession, probe_cfg_ms(1, 10000)),
+          transport(add_fake_link(lm, 0)),
+          delivered(),
+          ctrl(lm, true,
+               with_deliver
+                   ? HandleCtrlData([this](const uint8_t* payload, std::size_t len) {
+                         record(payload, len);
+                     })
+                   : HandleCtrlData{}) {}
+
+    ~CtrlEnv() { lm.set_packet_handler(nullptr); }
+    CtrlEnv(const CtrlEnv&) = delete;
+    CtrlEnv& operator=(const CtrlEnv&) = delete;
+
+    void record(const uint8_t* payload, std::size_t len) {
+        if (len == 0) {
+            delivered.emplace_back();
+        } else {
+            delivered.emplace_back(reinterpret_cast<const char*>(payload), len);
+        }
+    }
+
+    void set_peer(uint32_t peer_session_id) {
+        confirm_peer_session(lm, *transport, 0, peer_session_id);
+    }
+};
+
+void test_ctrl_normal_delivery_and_duplicates() {
+    CtrlEnv env;
+    env.set_peer(100);
+
+    send_ctrl_payload(env.ctrl, 100, 1, "first");
+    send_ctrl_payload(env.ctrl, 100, 2, "second");
+    const std::vector<std::string> expected = {"first", "second"};
+    CHECK(env.delivered == expected);
+
+    // Duplicate copies must not be delivered again, even with different bytes.
+    send_ctrl_payload(env.ctrl, 100, 1, "dup-first");
+    send_ctrl_payload(env.ctrl, 100, 2, "dup-second");
+    CHECK(env.delivered == expected);
+}
+
+void test_ctrl_out_of_order_and_old_packet_edges() {
+    CtrlEnv ooo;
+    ooo.set_peer(100);
+    send_ctrl_payload(ooo.ctrl, 100, 10, "ten");
+    send_ctrl_payload(ooo.ctrl, 100, 8, "eight");
+    const std::vector<std::string> expected_ooo = {"ten", "eight"};
+    CHECK(ooo.delivered == expected_ooo);
+    send_ctrl_payload(ooo.ctrl, 100, 8, "eight-again");
+    send_ctrl_payload(ooo.ctrl, 100, 10, "ten-again");
+    CHECK(ooo.delivered == expected_ooo);
+
+    // After seq 100: offset 63 (seq 37) is still in-window, offset 64 (36)
+    // and older (35) are outside the window.
+    CtrlEnv env;
+    env.set_peer(100);
+    send_ctrl_payload(env.ctrl, 100, 100, "hundred");
+    send_ctrl_payload(env.ctrl, 100, 36, "offset-64");
+    CHECK(env.delivered == std::vector<std::string>({"hundred"}));
+    send_ctrl_payload(env.ctrl, 100, 37, "offset-63");
+    CHECK(env.delivered == std::vector<std::string>({"hundred", "offset-63"}));
+    send_ctrl_payload(env.ctrl, 100, 35, "offset-65");
+    send_ctrl_payload(env.ctrl, 100, 100, "dup-hundred");
+    CHECK(env.delivered == std::vector<std::string>({"hundred", "offset-63"}));
+}
+
+void test_ctrl_sequence_wrap() {
+    CtrlEnv env;
+    env.set_peer(100);
+
+    send_ctrl_payload(env.ctrl, 100, 0xFFFFFFFFu, "ffffffff");
+    send_ctrl_payload(env.ctrl, 100, 0u, "zero");
+    send_ctrl_payload(env.ctrl, 100, 1u, "one");
+    send_ctrl_payload(env.ctrl, 100, 0xFFFFFFFEu, "fffffffe");
+    const std::vector<std::string> expected = {
+        "ffffffff", "zero", "one", "fffffffe"};
+    CHECK(env.delivered == expected);
+
+    // Replays of the wrapped sequences are all rejected.
+    send_ctrl_payload(env.ctrl, 100, 0xFFFFFFFFu, "dup");
+    send_ctrl_payload(env.ctrl, 100, 0u, "dup");
+    send_ctrl_payload(env.ctrl, 100, 1u, "dup");
+    send_ctrl_payload(env.ctrl, 100, 0xFFFFFFFEu, "dup");
+    CHECK(env.delivered == expected);
+}
+
+void test_ctrl_invalid_packets_are_dropped() {
+    CtrlEnv env;
+    env.set_peer(100);
+
+    const std::string payload = "data";
+    const uint8_t* data = reinterpret_cast<const uint8_t*>(payload.data());
+    const uint16_t data_len = static_cast<uint16_t>(payload.size());
+
+    // Non-CTRL packet types (and an unknown type value) are ignored.
+    const PacketType non_ctrl[] = {PacketType::VIDEO, PacketType::FEC,
+                                   PacketType::PROBE, PacketType::PROBE_ACK};
+    for (PacketType type : non_ctrl) {
+        env.ctrl.on_recv_ctrl(0, make_ctrl_view(100, 1, data, data_len, type));
+    }
+    env.ctrl.on_recv_ctrl(
+        0, make_ctrl_view(100, 1, data, data_len, static_cast<PacketType>(0xFF)));
+    CHECK(env.delivered.empty());
+
+    // Session id 0, oversized payload_length, and len > 0 with null payload.
+    env.ctrl.on_recv_ctrl(0, make_ctrl_view(0, 1, data, data_len));
+    env.ctrl.on_recv_ctrl(
+        0, make_ctrl_view(100, 1, data,
+                          static_cast<uint16_t>(multipath::MAX_UDP_PAYLOAD + 1)));
+    env.ctrl.on_recv_ctrl(0, make_ctrl_view(100, 1, data,
+                                            static_cast<uint16_t>(0xFFFFu)));
+    env.ctrl.on_recv_ctrl(0, make_ctrl_view(100, 1, nullptr, data_len));
+    CHECK(env.delivered.empty());
+
+    // None of the rejected packets consumed seq 1 (or changed session state).
+    send_ctrl_payload(env.ctrl, 100, 1, "ok");
+    CHECK(env.delivered == std::vector<std::string>({"ok"}));
+
+    // len == 0 with null payload is valid and delivered as an empty packet.
+    send_ctrl_payload(env.ctrl, 100, 2, std::string());
+    CHECK(env.delivered.size() == 2);
+    CHECK(env.delivered[1].empty());
+
+    // len == MAX_CTRL_PAYLOAD is the inclusive upper boundary; 1188+ is
+    // rejected (hook semantics changed from MAX_UDP_PAYLOAD to MAX_CTRL_PAYLOAD).
+    const std::string max_payload(
+        static_cast<std::size_t>(multipath::MAX_CTRL_PAYLOAD), 'M');
+    send_ctrl_payload(env.ctrl, 100, 3, max_payload);
+    CHECK(env.delivered.size() == 3);
+    CHECK(env.delivered[2] == max_payload);
+
+    send_ctrl_payload(env.ctrl, 100, 4, std::string(
+        static_cast<std::size_t>(multipath::MAX_CTRL_PAYLOAD + 1), 'N'));
+    CHECK(env.delivered.size() == 3);
+}
+
+void test_ctrl_null_deliver_callback_is_dropped() {
+    CtrlEnv env(false);
+    env.set_peer(100);
+    send_ctrl_payload(env.ctrl, 100, 1, "no-callback");
+    send_ctrl_payload(env.ctrl, 100, 2, "no-callback");
+    CHECK(env.delivered.empty());
+}
+
+void test_ctrl_session_unconfirmed() {
+    CtrlEnv env;
+    CHECK(env.lm.peer_session_id(0) == 0);
+
+    // LinkManager has no confirmed peer yet: packets must not be delivered.
+    send_ctrl_payload(env.ctrl, 100, 1, "unconfirmed");
+    send_ctrl_payload(env.ctrl, 200, 1, "unconfirmed");
+    CHECK(env.delivered.empty());
+
+    // Confirming the link session lets the same seq through on first valid arrival.
+    env.set_peer(100);
+    send_ctrl_payload(env.ctrl, 100, 1, "confirmed");
+    CHECK(env.delivered == std::vector<std::string>({"confirmed"}));
+
+    // With a known link session, a mismatching packet session is still dropped.
+    CtrlEnv wrong;
+    wrong.set_peer(100);
+    send_ctrl_payload(wrong.ctrl, 200, 1, "wrong-sid");
+    CHECK(wrong.delivered.empty());
+    send_ctrl_payload(wrong.ctrl, 100, 1, "right-sid");
+    CHECK(wrong.delivered == std::vector<std::string>({"right-sid"}));
+}
+
+void test_ctrl_peer_restart_resets_dedup() {
+    CtrlEnv env;
+    env.set_peer(100);
+    send_ctrl_payload(env.ctrl, 100, 1, "old-session-seq1");
+    CHECK(env.delivered == std::vector<std::string>({"old-session-seq1"}));
+    send_ctrl_payload(env.ctrl, 100, 1, "old-dup");
+    CHECK(env.delivered.size() == 1);
+
+    // Peer restarts with a new session id; seq 1 must be accepted again.
+    env.set_peer(200);
+    send_ctrl_payload(env.ctrl, 200, 1, "new-session-seq1");
+    CHECK(env.delivered ==
+          std::vector<std::string>({"old-session-seq1", "new-session-seq1"}));
+    send_ctrl_payload(env.ctrl, 200, 1, "new-dup");
+    CHECK(env.delivered.size() == 2);
+}
+
+void test_ctrl_stale_session_does_not_touch_window() {
+    CtrlEnv env;
+    env.set_peer(200);
+    send_ctrl_payload(env.ctrl, 200, 5, "five");
+    CHECK(env.delivered == std::vector<std::string>({"five"}));
+
+    // A packet from the old session must be dropped without resetting the window.
+    send_ctrl_payload(env.ctrl, 100, 6, "stale-six");
+    CHECK(env.delivered.size() == 1);
+
+    // The window still contains seq 5, so a replay is rejected.
+    send_ctrl_payload(env.ctrl, 200, 5, "five-dup");
+    CHECK(env.delivered.size() == 1);
+
+    // The stale seq 6 was never consumed by the old-session packet.
+    send_ctrl_payload(env.ctrl, 200, 6, "six");
+    CHECK(env.delivered == std::vector<std::string>({"five", "six"}));
+}
+
+void test_ctrl_duplicate_across_links_same_session() {
+    LinkManager lm(kCtrlTestLocalSession, probe_cfg_ms(1, 10000));
+    FakeTransport* t0 = add_fake_link(lm, 0);
+    FakeTransport* t1 = add_fake_link(lm, 1);
+    confirm_peer_session(lm, *t0, 0, 100);
+    confirm_peer_session(lm, *t1, 1, 100);
+
+    std::vector<std::string> delivered;
+    ControlEngine ctrl(lm, true,
+                       [&delivered](const uint8_t* payload, std::size_t len) {
+                           if (len == 0) {
+                               delivered.emplace_back();
+                           } else {
+                               delivered.emplace_back(
+                                   reinterpret_cast<const char*>(payload), len);
+                           }
+                       });
+
+    // Same (peer session, seq) arriving on two links is delivered once.
+    send_ctrl_payload(ctrl, 100, 7, "link0", 0);
+    send_ctrl_payload(ctrl, 100, 7, "link1", 1);
+    CHECK(delivered == std::vector<std::string>({"link0"}));
+
+    send_ctrl_payload(ctrl, 100, 8, "link1-new", 1);
+    CHECK(delivered == std::vector<std::string>({"link0", "link1-new"}));
+    lm.set_packet_handler(nullptr);
+}
+
+void test_ctrl_lm_handler_routes_to_engine() {
+    CtrlEnv env;
+    env.set_peer(100);
+    const std::string payload = "routed";
+    const PacketView ctrl_view = make_ctrl_view(
+        100, 1, reinterpret_cast<const uint8_t*>(payload.data()),
+        static_cast<uint16_t>(payload.size()));
+    CHECK(env.lm.recv_packet(0, ctrl_view));
+    CHECK(env.delivered == std::vector<std::string>({"routed"}));
+
+    const PacketView video_view = make_ctrl_view(
+        100, 2, reinterpret_cast<const uint8_t*>(payload.data()),
+        static_cast<uint16_t>(payload.size()), PacketType::VIDEO);
+    CHECK(env.lm.recv_packet(0, video_view));
+    CHECK(env.delivered.size() == 1);
+}
+
+// ================================================================ 11. ControlEngine::send_ctrl (P3)
+
+ProbeConfig degraded_probe_cfg() {
+    ProbeConfig cfg = probe_cfg_ms(1, 10000);
+    cfg.recover_on_rtt_ms = 20.0;
+    cfg.degrade_on_rtt_ms = 40.0;
+    return cfg;
+}
+
+struct SendCtrlEnv {
+    LinkManager lm;
+    std::array<FakeTransport*, multipath::MAX_LINKS> links{};
+    ControlEngine ctrl;
+
+    explicit SendCtrlEnv(uint32_t session_id = kCtrlTestLocalSession,
+                         ProbeConfig cfg = probe_cfg_ms(1, 10000),
+                         HandleCtrlData on_deliver = nullptr)
+        : lm(session_id, cfg), links{}, ctrl(lm, true, std::move(on_deliver)) {}
+
+    ~SendCtrlEnv() { lm.set_packet_handler(nullptr); }
+    SendCtrlEnv(const SendCtrlEnv&) = delete;
+    SendCtrlEnv& operator=(const SendCtrlEnv&) = delete;
+
+    void add_link(uint8_t link_id) {
+        CHECK(link_id < links.size());
+        CHECK(links[link_id] == nullptr);
+        auto t = std::make_unique<FakeTransport>();
+        links[link_id] = t.get();
+        CHECK(lm.add_link(link_id, std::move(t)));
+    }
+
+    FakeTransport& link(uint8_t link_id) {
+        CHECK(link_id < links.size() && links[link_id] != nullptr);
+        return *links[link_id];
+    }
+
+    void confirm_link(uint8_t link_id, uint32_t peer_session_id,
+                      bool degraded = false) {
+        sleep_tick(1);
+        lm.on_timer();
+        if (degraded) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        send_probe_ack(lm, last_probe_seq(link(link_id)), link_id,
+                       peer_session_id, lm.session_id());
+        LinkState state = LinkState::Down;
+        CHECK(lm.get_link_state(link_id, state));
+        CHECK(state == (degraded ? LinkState::Degraded : LinkState::Active));
+    }
+
+    void clear_sent() {
+        for (FakeTransport* t : links) {
+            if (t != nullptr) t->sent.clear();
+        }
+    }
+};
+
+bool expect_ctrl_packet(const std::vector<uint8_t>& bytes, uint8_t link_id,
+                        uint32_t session_id, const std::string& payload,
+                        PacketView& out_view) {
+    CHECK(!bytes.empty());
+    const bool decoded =
+        !bytes.empty() &&
+        multipath::packet_decode(bytes.data(), bytes.size(), out_view);
+    CHECK(decoded);
+    if (!decoded) return false;
+    CHECK(out_view.common_header.version == multipath::PROTOCOL_VERSION);
+    CHECK(out_view.common_header.type == PacketType::CTRL);
+    CHECK(out_view.common_header.link_id == link_id);
+    CHECK(out_view.common_header.session_id == session_id);
+    CHECK(out_view.common_header.payload_length ==
+          static_cast<uint16_t>(payload.size()));
+    CHECK(payload.empty() ||
+          std::memcmp(out_view.payload, payload.data(), payload.size()) == 0);
+    return true;
+}
+
+uint32_t ctrl_seq_of(const std::vector<uint8_t>& bytes) {
+    PacketView view{};
+    const bool decoded =
+        multipath::packet_decode(bytes.data(), bytes.size(), view);
+    CHECK(decoded);
+    if (!decoded) return 0;
+    CHECK(view.common_header.type == PacketType::CTRL);
+    return view.common_header.type_seq;
+}
+
+void test_ctrl_send_dual_active() {
+    SendCtrlEnv env;
+    env.add_link(0);
+    env.add_link(1);
+    env.confirm_link(0, 100u);
+    env.confirm_link(1, 100u);
+    env.clear_sent();
+
+    const std::string payload = "dual-active-payload";
+    CHECK(env.ctrl.send_ctrl(
+        reinterpret_cast<const uint8_t*>(payload.data()), payload.size()));
+    CHECK(env.link(0).sent.size() == 1);
+    CHECK(env.link(1).sent.size() == 1);
+    if (env.link(0).sent.size() == 1 && env.link(1).sent.size() == 1) {
+        PacketView v0{}, v1{};
+        expect_ctrl_packet(env.link(0).sent[0], 0, env.lm.session_id(),
+                           payload, v0);
+        expect_ctrl_packet(env.link(1).sent[0], 1, env.lm.session_id(),
+                           payload, v1);
+        CHECK(v0.common_header.type_seq == v1.common_header.type_seq);
+    }
+}
+
+void test_ctrl_send_active_and_degraded() {
+    SendCtrlEnv env(kCtrlTestLocalSession, degraded_probe_cfg());
+    env.add_link(0);
+    env.add_link(1);
+    env.confirm_link(0, 100u, false);
+    env.confirm_link(1, 100u, true);
+    env.clear_sent();
+
+    const std::string payload = "active-and-degraded";
+    CHECK(env.ctrl.send_ctrl(
+        reinterpret_cast<const uint8_t*>(payload.data()), payload.size()));
+    CHECK(env.link(0).sent.size() == 1);
+    CHECK(env.link(1).sent.size() == 1);
+    if (env.link(0).sent.size() == 1 && env.link(1).sent.size() == 1) {
+        PacketView v0{}, v1{};
+        expect_ctrl_packet(env.link(0).sent[0], 0, env.lm.session_id(),
+                           payload, v0);
+        expect_ctrl_packet(env.link(1).sent[0], 1, env.lm.session_id(),
+                           payload, v1);
+        CHECK(v0.common_header.type_seq == v1.common_header.type_seq);
+    }
+}
+
+void test_ctrl_send_sequence_monotonic() {
+    SendCtrlEnv env;
+    env.add_link(0);
+    env.add_link(1);
+    env.confirm_link(0, 100u);
+    env.confirm_link(1, 100u);
+    env.clear_sent();
+
+    for (int i = 0; i < 3; ++i) {
+        const std::string payload = "seq-" + std::to_string(i);
+        CHECK(env.ctrl.send_ctrl(
+            reinterpret_cast<const uint8_t*>(payload.data()), payload.size()));
+    }
+    CHECK(env.link(0).sent.size() == 3);
+    CHECK(env.link(1).sent.size() == 3);
+    if (env.link(0).sent.size() == 3 && env.link(1).sent.size() == 3) {
+        uint32_t prev = ctrl_seq_of(env.link(0).sent[0]);
+        CHECK(ctrl_seq_of(env.link(1).sent[0]) == prev);
+        for (std::size_t i = 1; i < 3; ++i) {
+            const uint32_t seq0 = ctrl_seq_of(env.link(0).sent[i]);
+            const uint32_t seq1 = ctrl_seq_of(env.link(1).sent[i]);
+            CHECK(seq0 == prev + 1u);
+            CHECK(seq1 == seq0);
+            prev = seq0;
+        }
+    }
+}
+
+void test_ctrl_send_state_filtering() {
+    const std::string payload = "state-filter";
+    const uint8_t* data = reinterpret_cast<const uint8_t*>(payload.data());
+
+    // Active + Down: only the Active link receives the packet.
+    SendCtrlEnv active_down;
+    active_down.add_link(0);
+    active_down.add_link(1);
+    active_down.confirm_link(0, 100u);
+    LinkState state = LinkState::Active;
+    CHECK(active_down.lm.get_link_state(0, state));
+    CHECK(state == LinkState::Active);
+    CHECK(active_down.lm.get_link_state(1, state));
+    CHECK(state == LinkState::Down);
+    active_down.clear_sent();
+    CHECK(active_down.ctrl.send_ctrl(data, payload.size()));
+    CHECK(active_down.link(0).sent.size() == 1);
+    CHECK(active_down.link(1).sent.empty());
+    if (active_down.link(0).sent.size() == 1) {
+        PacketView view{};
+        expect_ctrl_packet(active_down.link(0).sent[0], 0,
+                           active_down.lm.session_id(), payload, view);
+    }
+
+    // Degraded + Down: Degraded is still usable.
+    SendCtrlEnv degraded_down(kCtrlTestLocalSession, degraded_probe_cfg());
+    degraded_down.add_link(0);
+    degraded_down.add_link(1);
+    degraded_down.confirm_link(0, 100u, true);
+    CHECK(degraded_down.lm.get_link_state(0, state));
+    CHECK(state == LinkState::Degraded);
+    CHECK(degraded_down.lm.get_link_state(1, state));
+    CHECK(state == LinkState::Down);
+    degraded_down.clear_sent();
+    CHECK(degraded_down.ctrl.send_ctrl(data, payload.size()));
+    CHECK(degraded_down.link(0).sent.size() == 1);
+    CHECK(degraded_down.link(1).sent.empty());
+    if (degraded_down.link(0).sent.size() == 1) {
+        PacketView view{};
+        expect_ctrl_packet(degraded_down.link(0).sent[0], 0,
+                           degraded_down.lm.session_id(), payload, view);
+    }
+
+    // All links Down: no packets, returns false.
+    SendCtrlEnv all_down;
+    all_down.add_link(0);
+    all_down.add_link(1);
+    all_down.clear_sent();
+    CHECK(!all_down.ctrl.send_ctrl(data, payload.size()));
+    CHECK(all_down.link(0).sent.empty());
+    CHECK(all_down.link(1).sent.empty());
+
+    // No registered links at all: no packets, returns false.
+    SendCtrlEnv empty;
+    CHECK(!empty.ctrl.send_ctrl(data, payload.size()));
+}
+
+void test_ctrl_send_transport_failure() {
+    SendCtrlEnv env;
+    env.add_link(0);
+    env.add_link(1);
+    env.confirm_link(0, 100u);
+    env.confirm_link(1, 100u);
+    env.clear_sent();
+
+    const std::string payload = "fallback-to-link1";
+    const uint8_t* data = reinterpret_cast<const uint8_t*>(payload.data());
+
+    // Link 0 send fails; link 1 must still be attempted and receive the packet.
+    env.link(0).send_ok = false;
+    CHECK(env.ctrl.send_ctrl(data, payload.size()));
+    CHECK(env.link(0).sent.empty());
+    CHECK(env.link(1).sent.size() == 1);
+    if (env.link(1).sent.size() == 1) {
+        PacketView view{};
+        expect_ctrl_packet(env.link(1).sent[0], 1, env.lm.session_id(),
+                           payload, view);
+    }
+
+    // All sends fail: returns false and no packets are recorded.
+    env.link(1).send_ok = false;
+    env.clear_sent();
+    CHECK(!env.ctrl.send_ctrl(data, payload.size()));
+    CHECK(env.link(0).sent.empty());
+    CHECK(env.link(1).sent.empty());
+}
+
+void test_ctrl_send_parameter_validation() {
+    SendCtrlEnv env;
+    env.add_link(0);
+    env.add_link(1);
+    env.confirm_link(0, 100u);
+    env.confirm_link(1, 100u);
+    env.clear_sent();
+
+    const uint8_t byte = 0x42;
+
+    // Null payload with len > 0: rejected, no packets, sequence not advanced.
+    CHECK(!env.ctrl.send_ctrl(nullptr, 1));
+    CHECK(env.link(0).sent.empty());
+    CHECK(env.link(1).sent.empty());
+
+    // Oversized payloads: rejected, no packets, sequence not advanced.
+    CHECK(!env.ctrl.send_ctrl(&byte, multipath::MAX_CTRL_PAYLOAD + 1));
+    CHECK(env.link(0).sent.empty());
+    CHECK(env.link(1).sent.empty());
+    CHECK(!env.ctrl.send_ctrl(&byte, 65535));
+    CHECK(env.link(0).sent.empty());
+    CHECK(env.link(1).sent.empty());
+
+    // The first valid send must still use sequence 0.
+    const std::string first = "first-after-invalid";
+    CHECK(env.ctrl.send_ctrl(
+        reinterpret_cast<const uint8_t*>(first.data()), first.size()));
+    CHECK(env.link(0).sent.size() == 1);
+    CHECK(env.link(1).sent.size() == 1);
+    if (env.link(0).sent.size() == 1) {
+        CHECK(ctrl_seq_of(env.link(0).sent[0]) == 0u);
+        PacketView view{};
+        expect_ctrl_packet(env.link(0).sent[0], 0, env.lm.session_id(),
+                           first, view);
+    }
+
+    // Invalid call between valid calls must not consume a sequence number.
+    CHECK(!env.ctrl.send_ctrl(&byte, multipath::MAX_CTRL_PAYLOAD + 1));
+    const std::string second = "second-after-invalid";
+    CHECK(env.ctrl.send_ctrl(
+        reinterpret_cast<const uint8_t*>(second.data()), second.size()));
+    CHECK(env.link(0).sent.size() == 2);
+    if (env.link(0).sent.size() == 2) {
+        CHECK(ctrl_seq_of(env.link(0).sent[1]) == 1u);
+    }
+
+    // Maximum legal CTRL payload encodes, sends and decodes exactly.
+    const std::string max_payload(
+        static_cast<std::size_t>(multipath::MAX_CTRL_PAYLOAD), '\x5A');
+    CHECK(env.ctrl.send_ctrl(
+        reinterpret_cast<const uint8_t*>(max_payload.data()), max_payload.size()));
+    CHECK(env.link(0).sent.size() == 3);
+    CHECK(env.link(1).sent.size() == 3);
+    if (env.link(0).sent.size() == 3 && env.link(1).sent.size() == 3) {
+        PacketView v0{}, v1{};
+        expect_ctrl_packet(env.link(0).sent[2], 0, env.lm.session_id(),
+                           max_payload, v0);
+        expect_ctrl_packet(env.link(1).sent[2], 1, env.lm.session_id(),
+                           max_payload, v1);
+        CHECK(v0.common_header.payload_length == multipath::MAX_CTRL_PAYLOAD);
+    }
+}
+
+void test_ctrl_send_zero_length_payload() {
+    SendCtrlEnv env;
+    env.add_link(0);
+    env.add_link(1);
+    env.confirm_link(0, 100u);
+    env.confirm_link(1, 100u);
+    env.clear_sent();
+
+    CHECK(env.ctrl.send_ctrl(nullptr, 0));
+    CHECK(env.link(0).sent.size() == 1);
+    CHECK(env.link(1).sent.size() == 1);
+    if (env.link(0).sent.size() == 1) {
+        PacketView v0{};
+        const bool decoded0 = multipath::packet_decode(
+            env.link(0).sent[0].data(), env.link(0).sent[0].size(), v0);
+        CHECK(decoded0);
+        if (decoded0) {
+            CHECK(v0.common_header.type == PacketType::CTRL);
+            CHECK(v0.common_header.payload_length == 0);
+            CHECK(v0.common_header.link_id == 0);
+        }
+    }
+    if (env.link(1).sent.size() == 1) {
+        PacketView v1{};
+        const bool decoded1 = multipath::packet_decode(
+            env.link(1).sent[0].data(), env.link(1).sent[0].size(), v1);
+        CHECK(decoded1);
+        if (decoded1) {
+            CHECK(v1.common_header.payload_length == 0);
+            CHECK(v1.common_header.link_id == 1);
+        }
+    }
+}
+
+void test_ctrl_send_end_to_end_dedup() {
+    std::vector<std::string> delivered;
+    const HandleCtrlData on_deliver =
+        [&delivered](const uint8_t* payload, std::size_t len) {
+            if (len == 0) {
+                delivered.emplace_back();
+            } else {
+                delivered.emplace_back(
+                    reinterpret_cast<const char*>(payload), len);
+            }
+        };
+
+    SendCtrlEnv node_a(0xAAAAu);
+    SendCtrlEnv node_b(0xBBBBu, probe_cfg_ms(1, 10000), on_deliver);
+    node_a.add_link(0);
+    node_a.add_link(1);
+    node_b.add_link(0);
+    node_b.add_link(1);
+    node_a.confirm_link(0, 0xBBBBu);
+    node_a.confirm_link(1, 0xBBBBu);
+    node_b.confirm_link(0, 0xAAAAu);
+    node_b.confirm_link(1, 0xAAAAu);
+    node_a.clear_sent();
+    node_b.clear_sent();
+
+    const std::string payload = "e2e-control-payload";
+    CHECK(node_a.ctrl.send_ctrl(
+        reinterpret_cast<const uint8_t*>(payload.data()), payload.size()));
+    CHECK(node_a.link(0).sent.size() == 1);
+    CHECK(node_a.link(1).sent.size() == 1);
+    if (node_a.link(0).sent.size() == 1 && node_a.link(1).sent.size() == 1) {
+        PacketView v0{}, v1{};
+        const bool ok0 = multipath::packet_decode(
+            node_a.link(0).sent[0].data(), node_a.link(0).sent[0].size(), v0);
+        const bool ok1 = multipath::packet_decode(
+            node_a.link(1).sent[0].data(), node_a.link(1).sent[0].size(), v1);
+        CHECK(ok0);
+        CHECK(ok1);
+        if (ok0 && ok1) {
+            node_b.ctrl.on_recv_ctrl(0, v0);
+            node_b.ctrl.on_recv_ctrl(1, v1);
+            CHECK(delivered.size() == 1);
+            if (!delivered.empty()) CHECK(delivered[0] == payload);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1560,6 +2743,40 @@ int main() {
     run("state thresholds and recovery", test_linkmanager_state_thresholds_and_recovery);
     run("RTT/jitter degrade and recover", test_linkmanager_rtt_jitter_thresholds);
     run("packet routing and PROBE reply", test_linkmanager_routing_and_probe_reply);
+    run("remove link and get link state", test_linkmanager_remove_link_and_get_state);
+
+    section("9. DedupWindow accept boundaries (P3)");
+    run("initial state, first accept and reset", test_dedup_initial_state_and_reset);
+    run("duplicates and monotonic advance", test_dedup_duplicates_and_monotonic_advance);
+    run("backward offsets 1..63 and >=64", test_dedup_backward_window_offsets);
+    run("forward jumps 1..63 and bitmap shifts", test_dedup_forward_jump_offsets);
+    run("forward jumps >=64 reset window", test_dedup_forward_jump_window_reset);
+    run("full window and sliding expiry", test_dedup_full_window_and_sliding_expiry);
+    run("sequence wrap-around", test_dedup_sequence_wrap);
+    run("half-range forward/backward boundary", test_dedup_half_range_boundary);
+    run("reference model randomized comparison", test_dedup_reference_model);
+
+    section("10. ControlEngine on_recv_ctrl (P3)");
+    run("normal delivery and duplicates", test_ctrl_normal_delivery_and_duplicates);
+    run("out-of-order and old packet edges", test_ctrl_out_of_order_and_old_packet_edges);
+    run("sequence wrap-around", test_ctrl_sequence_wrap);
+    run("invalid packets are dropped", test_ctrl_invalid_packets_are_dropped);
+    run("null deliver callback dropped", test_ctrl_null_deliver_callback_is_dropped);
+    run("session unconfirmed", test_ctrl_session_unconfirmed);
+    run("peer restart resets dedup", test_ctrl_peer_restart_resets_dedup);
+    run("stale session keeps window", test_ctrl_stale_session_does_not_touch_window);
+    run("duplicate across links", test_ctrl_duplicate_across_links_same_session);
+    run("LinkManager handler routes to engine", test_ctrl_lm_handler_routes_to_engine);
+
+    section("11. ControlEngine send_ctrl (P3)");
+    run("dual-link Active + Active", test_ctrl_send_dual_active);
+    run("Active + Degraded redundancy", test_ctrl_send_active_and_degraded);
+    run("sequence increments once per send", test_ctrl_send_sequence_monotonic);
+    run("link state filtering", test_ctrl_send_state_filtering);
+    run("single-link send failure fallback", test_ctrl_send_transport_failure);
+    run("parameter and max payload validation", test_ctrl_send_parameter_validation);
+    run("zero-length payload boundary", test_ctrl_send_zero_length_payload);
+    run("end-to-end A dual-send -> B dedup", test_ctrl_send_end_to_end_dedup);
 
     std::printf("\n%d/%d checks passed\n", g_checks - g_failed, g_checks);
     return g_failed == 0 ? 0 : 1;

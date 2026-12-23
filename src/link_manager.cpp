@@ -17,6 +17,7 @@ namespace multipath
 
     /*
     @brief Generate a random number for session id
+    * session_id = 0 represent no device
     */
     uint32_t LinkManager::generate_sessionid()
     {
@@ -161,11 +162,44 @@ namespace multipath
         {
             const int err = errno;
             links_[link_id].transport->close();
+            links_[link_id].transport.reset();
             std::cerr << "add_link: link " << static_cast<int>(link_id)
                       << " epoll_ctl(ADD) failed: " << std::strerror(err) << '\n';
             errno = err;
             return false;
         }
+        return true;
+    }
+
+    /**
+     * @brief Remove a registered link from the manager.
+     * @param link_id The ID of the link to remove.
+     * @return true on success; false if link_id is invalid or unregistered.
+     * @note Deletes the transport fd from epoll, closes the transport and resets
+     *       the link slot (status, pending probes, loss window, session state).
+     */
+    bool LinkManager::remove_link(uint8_t link_id)
+    {
+        if (link_id >= links_.size() || links_[link_id].transport == nullptr)
+        {
+            errno = EINVAL;
+            return false;
+        }
+
+        LinkSlot &slot = links_[link_id];
+        const int fd = slot.transport->fd();
+        if (fd >= 0 && !epoll_.del(fd))
+        {
+            const int err = errno;
+            std::cerr << "remove_link: link " << static_cast<int>(link_id)
+                      << " epoll_ctl(DEL) failed: " << std::strerror(err) << '\n';
+            errno = err;
+            return false;
+        }
+
+        slot.transport->close();
+        slot.transport.reset();
+        slot = LinkSlot{};
         return true;
     }
 
@@ -386,11 +420,12 @@ namespace multipath
         }
 
         // If Peer node restart. Clear all previous status.
+        //pending probe will be clear as well, prevent the old seesion packets' fake trigger.
         const auto sent_at = sent_probe->sent_at;
         if (links_[link_id].has_peer && (packet.common_header.session_id != links_[link_id].peer_session_id))
         {
             LinkStatus newStatus{};
-            links_[link_id].pending.clear();
+            links_[link_id].pending.clear(); 
             links_[link_id].status = newStatus;
             links_[link_id].status.probes_sent = 1;
             links_[link_id].loss_window.clear();
@@ -504,6 +539,11 @@ namespace multipath
         uint8_t buffer[MAX_UDP_PAYLOAD];
         for (;;)
         {
+            // A packet handler may have removed this link during recv_packet().
+            if (link_id >= links_.size() || links_[link_id].transport == nullptr)
+            {
+                return;
+            }
             ssize_t bytes_received = links_[link_id].transport->recv(buffer, sizeof(buffer));
             if (bytes_received < 0)
             {
@@ -609,5 +649,25 @@ namespace multipath
         else if (links_[link_id].status.state == LinkState::Down)
             links_[link_id].status.state = LinkState::Degraded;
     }
+
+
+    uint32_t LinkManager::peer_session_id(uint8_t link_id)
+    {
+        if (link_id >= links_.size() || links_[link_id].transport == nullptr)
+            return 0; // invalid/unregistered link
+        return links_[link_id].peer_session_id;
+    }
+
+    bool LinkManager::get_link_state(uint8_t link_id, LinkState &out) const noexcept
+    {
+        if (link_id >= links_.size() || links_[link_id].transport == nullptr)
+        {
+            errno = EINVAL;
+            return false; // invalid/unregistered link; out unchanged
+        }
+        out = links_[link_id].status.state;
+        return true;
+    }
+
 
 } // namespace multipath
