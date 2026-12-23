@@ -19,7 +19,7 @@ namespace multipath
         uint32_t len = packet.common_header.payload_length;
         
         //validate the packet
-        if(len > MAX_CTRL_PAYLOAD) return;
+        if(len == 0 || len > MAX_CTRL_PAYLOAD) return;
         if(len > 0 && packet.payload == nullptr) return;
         if(on_deliver_ == nullptr) return;
         if(packet_sid == 0) return; 
@@ -39,6 +39,7 @@ namespace multipath
 
     bool ControlEngine::send_ctrl(const uint8_t *payload, std::size_t len)
     {
+        if(len == 0) return false;
         if(payload == nullptr && len > 0) return false;
         if(len > MAX_CTRL_PAYLOAD) return false;
         if(lm_.session_id() == 0) return false;

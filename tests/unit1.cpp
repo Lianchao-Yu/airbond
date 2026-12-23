@@ -2168,10 +2168,13 @@ void test_ctrl_invalid_packets_are_dropped() {
     send_ctrl_payload(env.ctrl, 100, 1, "ok");
     CHECK(env.delivered == std::vector<std::string>({"ok"}));
 
-    // len == 0 with null payload is valid and delivered as an empty packet.
+    // len == 0 is invalid (CTRL requires 1..MAX_CTRL_PAYLOAD bytes): dropped,
+    // and the rejected packet must not consume seq 2.
     send_ctrl_payload(env.ctrl, 100, 2, std::string());
+    CHECK(env.delivered.size() == 1);
+    send_ctrl_payload(env.ctrl, 100, 2, "after-empty");
     CHECK(env.delivered.size() == 2);
-    CHECK(env.delivered[1].empty());
+    CHECK(env.delivered[1] == "after-empty");
 
     // len == MAX_CTRL_PAYLOAD is the inclusive upper boundary; 1188+ is
     // rejected (hook semantics changed from MAX_UDP_PAYLOAD to MAX_CTRL_PAYLOAD).
@@ -2502,7 +2505,7 @@ void test_ctrl_send_state_filtering() {
                            degraded_down.lm.session_id(), payload, view);
     }
 
-    // All links Down: no packets, returns false.
+    // All links Down: no packets, returns false, and does not consume a seq.
     SendCtrlEnv all_down;
     all_down.add_link(0);
     all_down.add_link(1);
@@ -2510,6 +2513,16 @@ void test_ctrl_send_state_filtering() {
     CHECK(!all_down.ctrl.send_ctrl(data, payload.size()));
     CHECK(all_down.link(0).sent.empty());
     CHECK(all_down.link(1).sent.empty());
+
+    // After a link becomes usable, the first successful send still uses seq 0.
+    all_down.confirm_link(0, 100u);
+    all_down.clear_sent();
+    CHECK(all_down.ctrl.send_ctrl(data, payload.size()));
+    CHECK(all_down.link(0).sent.size() == 1);
+    CHECK(all_down.link(1).sent.empty());
+    if (all_down.link(0).sent.size() == 1) {
+        CHECK(ctrl_seq_of(all_down.link(0).sent[0]) == 0u);
+    }
 
     // No registered links at all: no packets, returns false.
     SendCtrlEnv empty;
@@ -2538,12 +2551,22 @@ void test_ctrl_send_transport_failure() {
                            payload, view);
     }
 
-    // All sends fail: returns false and no packets are recorded.
+    // All sends fail: returns false, no packets, sequence not consumed.
     env.link(1).send_ok = false;
     env.clear_sent();
     CHECK(!env.ctrl.send_ctrl(data, payload.size()));
     CHECK(env.link(0).sent.empty());
     CHECK(env.link(1).sent.empty());
+
+    // Re-enabling link 1: next successful send uses seq 1 (not 2).
+    env.link(1).send_ok = true;
+    env.clear_sent();
+    CHECK(env.ctrl.send_ctrl(data, payload.size()));
+    CHECK(env.link(0).sent.empty());
+    CHECK(env.link(1).sent.size() == 1);
+    if (env.link(1).sent.size() == 1) {
+        CHECK(ctrl_seq_of(env.link(1).sent[0]) == 1u);
+    }
 }
 
 void test_ctrl_send_parameter_validation() {
@@ -2609,7 +2632,7 @@ void test_ctrl_send_parameter_validation() {
     }
 }
 
-void test_ctrl_send_zero_length_payload() {
+void test_ctrl_send_zero_length_payload_rejected() {
     SendCtrlEnv env;
     env.add_link(0);
     env.add_link(1);
@@ -2617,29 +2640,27 @@ void test_ctrl_send_zero_length_payload() {
     env.confirm_link(1, 100u);
     env.clear_sent();
 
-    CHECK(env.ctrl.send_ctrl(nullptr, 0));
+    // len == 0 is invalid: rejected before sending and before ctrl_seq_ advance.
+    CHECK(!env.ctrl.send_ctrl(nullptr, 0));
+    const uint8_t dummy = 0;
+    CHECK(!env.ctrl.send_ctrl(&dummy, 0));
+    CHECK(env.link(0).sent.empty());
+    CHECK(env.link(1).sent.empty());
+
+    // First valid send still uses type_seq 0.
+    const std::string payload = "after-zero-length";
+    CHECK(env.ctrl.send_ctrl(
+        reinterpret_cast<const uint8_t*>(payload.data()), payload.size()));
     CHECK(env.link(0).sent.size() == 1);
     CHECK(env.link(1).sent.size() == 1);
-    if (env.link(0).sent.size() == 1) {
-        PacketView v0{};
-        const bool decoded0 = multipath::packet_decode(
-            env.link(0).sent[0].data(), env.link(0).sent[0].size(), v0);
-        CHECK(decoded0);
-        if (decoded0) {
-            CHECK(v0.common_header.type == PacketType::CTRL);
-            CHECK(v0.common_header.payload_length == 0);
-            CHECK(v0.common_header.link_id == 0);
-        }
-    }
-    if (env.link(1).sent.size() == 1) {
-        PacketView v1{};
-        const bool decoded1 = multipath::packet_decode(
-            env.link(1).sent[0].data(), env.link(1).sent[0].size(), v1);
-        CHECK(decoded1);
-        if (decoded1) {
-            CHECK(v1.common_header.payload_length == 0);
-            CHECK(v1.common_header.link_id == 1);
-        }
+    if (env.link(0).sent.size() == 1 && env.link(1).sent.size() == 1) {
+        CHECK(ctrl_seq_of(env.link(0).sent[0]) == 0u);
+        PacketView v0{}, v1{};
+        expect_ctrl_packet(env.link(0).sent[0], 0, env.lm.session_id(),
+                           payload, v0);
+        expect_ctrl_packet(env.link(1).sent[0], 1, env.lm.session_id(),
+                           payload, v1);
+        CHECK(v0.common_header.type_seq == v1.common_header.type_seq);
     }
 }
 
@@ -2775,7 +2796,7 @@ int main() {
     run("link state filtering", test_ctrl_send_state_filtering);
     run("single-link send failure fallback", test_ctrl_send_transport_failure);
     run("parameter and max payload validation", test_ctrl_send_parameter_validation);
-    run("zero-length payload boundary", test_ctrl_send_zero_length_payload);
+    run("zero-length payload rejected", test_ctrl_send_zero_length_payload_rejected);
     run("end-to-end A dual-send -> B dedup", test_ctrl_send_end_to_end_dedup);
 
     std::printf("\n%d/%d checks passed\n", g_checks - g_failed, g_checks);
