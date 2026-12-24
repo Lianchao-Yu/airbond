@@ -2,11 +2,10 @@
 #include <cstring>
 namespace multipath
 {
-    explicit FEC::FEC(uint8_t num_per_group = 4, uint64_t timeout_ns = 5'000'000) noexcept
+    FEC::FEC(uint8_t num_per_group, uint64_t timeout_ns) noexcept
+        : timeout_ns_(timeout_ns),
+          num_per_group_(num_per_group < 2 ? 0 : num_per_group)
     {
-        // need to validate the num
-        num_per_group_ = num_per_group;
-        timeout_ns_ = timeout_ns;
     }
 
     bool FEC::add_packet(const uint8_t *payload, const uint16_t len, uint64_t now_ns,
@@ -18,7 +17,7 @@ namespace multipath
             return false;
 
         // if this is first packet or timeout packet
-        if (fec_.packet_count == 0 || (now_ns - first_pkt_ns_ > timeout_ns_) && now_ns >= first_pkt_ns_)
+        if (fec_.packet_count == 0 || ((now_ns - first_pkt_ns_ > timeout_ns_) && now_ns >= first_pkt_ns_))
         {
             reset(); // reset, prevent data pollution
             first_pkt_ns_ = now_ns;

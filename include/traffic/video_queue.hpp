@@ -31,6 +31,6 @@ namespace multipath
         std::size_t head_ = 0;   //point to the first slot(oldest slot) head_->[1][2][3]
         std::size_t tail_ = 0;   //point to the slot to be written [1][2]tail_->[3]
         std::size_t count_ = 0; 
-        const uint32_t capacity_ = 64; // the setting capacity of the queue
+        const uint32_t capacity_ = 64; // the setting active capacity of the queue
     };
 }

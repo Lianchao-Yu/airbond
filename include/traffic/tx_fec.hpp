@@ -20,7 +20,7 @@ namespace multipath
             std::array<uint8_t, MAX_VIDEO_PAYLOAD> xor_data;
         };
 
-        explicit FEC(uint8_t num_per_group = 4, uint64_t timeout_ns = 5'000'000) noexcept;
+        FEC(uint8_t num_per_group = 4, uint64_t timeout_ns = 5'000'000) noexcept;
 
         /**
          * @brief Adds a video packet to the current XOR FEC group.
@@ -32,7 +32,7 @@ namespace multipath
          * @param len     Payload length in bytes (1..MAX_VIDEO_PAYLOAD).
          * @param now_ns  Monotonic timestamp in nanoseconds.
          * @param seq     Sequence number of the video packet.
-         * @param out     Output parity packet written when a group completes.
+         * @param out     Output xor packet written when a group completes.
          * @return true if a full group completed and was written to @p out;
          *         false if input is invalid or the group is still incomplete.
          */

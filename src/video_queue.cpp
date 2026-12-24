@@ -3,9 +3,12 @@
 #include <cstring>
 namespace multipath
 {
-    VideoQueue::VideoQueue(uint32_t active_limit = kDefaultQueueCapacity) noexcept
+    VideoQueue::VideoQueue(uint32_t active_limit) noexcept
+        : capacity_(active_limit < 1u ? 1u
+                                      : (active_limit > kDefaultQueueCapacity
+                                             ? static_cast<uint32_t>(kDefaultQueueCapacity)
+                                             : active_limit))
     {
-        count_ = active_limit; //setting the maximum active count of the queue
     }
 
     bool VideoQueue::push(const uint8_t *payload, const uint32_t len, uint64_t now_ns) noexcept
@@ -41,10 +44,5 @@ namespace multipath
         head_ = 0;
         tail_ = 0;
     }
-
-    
-
-
-
 
 }
