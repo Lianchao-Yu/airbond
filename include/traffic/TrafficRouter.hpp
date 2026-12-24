@@ -12,55 +12,63 @@ namespace multipath
     class TrafficRouter
     {
     public:
-        /// 接管 LinkManager 的包回调并统一分发到 ControlEngine / FEC / 上层
+        enum class TxResult : uint8_t {
+            kFailed,          ///< VIDEO packet was not sent
+            kOk,              ///< VIDEO sent; no FEC packet or FEC sent too
+            kVideoOkFecFailed ///< VIDEO sent; full-group FEC packet failed
+        };
+
+        /// Owns the LinkManager packet callback and dispatches to ControlEngine / FEC / upper layer
         explicit TrafficRouter(LinkManager &lm,
                                ControlEngine &ctrl,
                                FEC &fec) noexcept;
+        ~TrafficRouter() noexcept;
 
         TrafficRouter(const TrafficRouter &) = delete;
         TrafficRouter &operator=(const TrafficRouter &) = delete;
+        TrafficRouter(TrafficRouter &&) = delete;
+        TrafficRouter &operator=(TrafficRouter &&) = delete;
 
         // -------------------------------------------------------------------------
-        // Tx：统一调度出口（ctrl 优先全链路 fan-out，video 按权重分流并喂给 FEC）
+        // Tx: unified scheduling path (ctrl fan-out first, then weighted video + FEC)
         // -------------------------------------------------------------------------
 
         /**
-         * @brief 发送控制包（高优先级，对当前非 Down 链路 fan-out）。
-         * @return 至少一条链路发送成功返回 true。
+         * @brief Send a control packet (high priority) to all non-Down links.
+         * @return true if at least one link sent successfully.
          */
         bool route_ctrl_tx(const uint8_t *encoded_pkt,
                            uint16_t len) noexcept;
 
         /**
-         * @brief 发送一条视频载荷。
+         * @brief Send one video payload.
          *
-         * 内部递增 video_seq_、送入 FEC::add_packet()；
-         * 若本组凑满，自动将生成的 FEC_Pkt 路由出去（尽量避开同组最后一个视频包的链路）。
+         * Increments video_seq_ and feeds FEC::add_packet().
+         * When a group completes, the generated FEC_Pkt is routed, avoiding the
+         * link used by the last video packet in the group when possible.
          */
-        bool route_video_tx(const uint8_t *payload,
-                            uint16_t len,
-                            uint64_t now_ns) noexcept;
+        TxResult route_video_tx(const uint8_t *payload,
+                                uint16_t len,
+                                uint64_t now_ns) noexcept;
 
         // -------------------------------------------------------------------------
-        // Rx：统一分发入口（按包头类型转交对应子模块）
+        // Rx: unified dispatch entry (forwards by packet type)
         // -------------------------------------------------------------------------
 
         /**
-         * @brief 处理从某条链路收到的已解码协议包。
-         * @return 成功分发返回 true；未注册对应处理器或类型不支持返回 false。
+         * @brief Handle a decoded packet received on a link.
+         * @return true if dispatched; false if unhandled or unsupported.
          */
-        bool route_rx(uint8_t link_id,
-                      const PacketView &packet,
-                      uint64_t now_ns) noexcept;
+        bool route_rx(const PacketView &packet) noexcept;
 
         uint32_t next_video_seq() const noexcept { return next_video_seq_; }
         void reset() noexcept;
 
     private:
-        /// 按当前链路状态选择一条非 Down 链路；is_fec 为 true 时尽量避开 last_video_link_
+        /// Pick one non-Down link from the current link state; avoid last_video_link_ when is_fec is true.
         uint8_t pick_link(const SelectedLinks &links, bool is_fec) noexcept;
 
-        /// 将 FEC 校验包编码并经由 lm_.send_packet() 发出
+        /// Encode the FEC parity packet and send it through lm_.send_packet().
         bool send_fec_pkt(const FEC::FEC_Pkt &fec_pkt,
                           const SelectedLinks &links) noexcept;
 

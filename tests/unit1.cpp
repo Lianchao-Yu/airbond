@@ -14,6 +14,8 @@
 #include "linkmanager/link_manager.hpp"
 #include "protocal/protocal.hpp"
 #include "traffic/control_engine.hpp"
+#include "traffic/TrafficRouter.hpp"
+#include "traffic/tx_fec.hpp"
 #include "transport/transport.hpp"
 #include "transport/udp_transport.hpp"
 
@@ -43,6 +45,7 @@ namespace {
 
 using multipath::ControlEngine;
 using multipath::DedupWindow;
+using multipath::FEC;
 using multipath::HandleCtrlData;
 using multipath::CommonHeader;
 using multipath::FecHeader;
@@ -53,6 +56,7 @@ using multipath::PacketType;
 using multipath::PacketView;
 using multipath::PacketSend;
 using multipath::ProbeConfig;
+using multipath::TrafficRouter;
 
 int g_checks = 0;
 int g_failed = 0;
@@ -933,7 +937,9 @@ public:
     }
     int fd() const noexcept override { return fd_; }
     bool send(const uint8_t* data, std::size_t len) noexcept override {
-        if (!send_ok) {
+        const bool is_fec =
+            len > 1 && data[1] == static_cast<uint8_t>(PacketType::FEC);
+        if (!send_ok || (fail_fec && is_fec)) {
             errno = EIO;
             return false;
         }
@@ -947,6 +953,7 @@ public:
 
     std::vector<std::vector<uint8_t>> sent;
     bool send_ok = true;
+    bool fail_fec = false;
 
 private:
     int fd_ = -1;
@@ -2711,6 +2718,295 @@ void test_ctrl_send_end_to_end_dedup() {
     }
 }
 
+// ================================================================ 12. TrafficRouter (P4 glue)
+
+struct RouterEnv {
+    LinkManager lm;
+    std::array<FakeTransport*, multipath::MAX_LINKS> links{};
+    ControlEngine ctrl;
+    FEC fec;
+    TrafficRouter router;
+
+    explicit RouterEnv(HandleCtrlData on_deliver = nullptr, uint8_t fec_group = 4)
+        : lm(kCtrlTestLocalSession, probe_cfg_ms(1, 10000)),
+          links{},
+          ctrl(lm, true, std::move(on_deliver), false),
+          fec(fec_group),
+          router(lm, ctrl, fec) {}
+
+    RouterEnv(const RouterEnv&) = delete;
+    RouterEnv& operator=(const RouterEnv&) = delete;
+
+    void add_link(uint8_t link_id) {
+        CHECK(link_id < links.size());
+        CHECK(links[link_id] == nullptr);
+        auto transport = std::make_unique<FakeTransport>();
+        links[link_id] = transport.get();
+        CHECK(lm.add_link(link_id, std::move(transport)));
+    }
+
+    FakeTransport& link(uint8_t link_id) {
+        CHECK(link_id < links.size() && links[link_id] != nullptr);
+        return *links[link_id];
+    }
+
+    void confirm_link(uint8_t link_id, uint32_t peer_session_id) {
+        sleep_tick(1);
+        lm.on_timer();
+        send_probe_ack(lm, last_probe_seq(link(link_id)), link_id,
+                       peer_session_id, lm.session_id());
+        LinkState state = LinkState::Down;
+        CHECK(lm.get_link_state(link_id, state));
+        CHECK(state == LinkState::Active);
+    }
+
+    void clear_sent() {
+        for (FakeTransport* t : links) {
+            if (t != nullptr) t->sent.clear();
+        }
+    }
+};
+
+void make_encoded_ctrl(uint8_t* buf, std::size_t cap, uint8_t link_id,
+                       uint32_t session_id, uint32_t seq,
+                       const std::string& payload, std::size_t& out_len) {
+    PacketSend send{};
+    send.common_header.version = multipath::PROTOCOL_VERSION;
+    send.common_header.type = PacketType::CTRL;
+    send.common_header.type_seq = seq;
+    send.common_header.link_id = link_id;
+    send.common_header.session_id = session_id;
+    send.common_header.payload_length = static_cast<uint16_t>(payload.size());
+    send.data = reinterpret_cast<const uint8_t*>(payload.data());
+    send.data_size = payload.size();
+    CHECK(multipath::packet_encode(send, buf, cap));
+    out_len = multipath::COMMON_HEADER_SIZE + payload.size();
+}
+
+void test_traffic_router_ctrl_rx_dispatch() {
+    std::vector<std::string> delivered;
+    RouterEnv env([&delivered](const uint8_t* payload, std::size_t len) {
+        delivered.emplace_back(reinterpret_cast<const char*>(payload), len);
+    });
+    env.add_link(0);
+    env.confirm_link(0, 100u);
+
+    const std::string payload = "ctrl-rx";
+    uint8_t buf[multipath::MAX_UDP_PAYLOAD] = {};
+    std::size_t len = 0;
+    make_encoded_ctrl(buf, sizeof(buf), 0, 100u, 1, payload, len);
+    PacketView view{};
+    CHECK(multipath::packet_decode(buf, len, view));
+    CHECK(env.lm.recv_packet(0, view));
+    CHECK(delivered.size() == 1);
+    if (!delivered.empty()) CHECK(delivered[0] == payload);
+
+    const uint8_t data[] = {0x5A};
+    PacketView video{};
+    video.common_header.type = PacketType::VIDEO;
+    video.common_header.link_id = 0;
+    video.common_header.payload_length = 1;
+    video.payload = data;
+    CHECK(env.router.route_rx(video));
+    CHECK(delivered.size() == 1);
+
+    PacketView fec{};
+    fec.common_header.type = PacketType::FEC;
+    fec.common_header.link_id = 0;
+    fec.common_header.payload_length = 1;
+    fec.payload = data;
+    CHECK(env.router.route_rx(fec));
+    CHECK(delivered.size() == 1);
+
+    PacketView probe{};
+    probe.common_header.type = PacketType::PROBE;
+    CHECK(!env.router.route_rx(probe));
+
+    PacketView unknown{};
+    unknown.common_header.type = static_cast<PacketType>(0xFF);
+    CHECK(!env.router.route_rx(unknown));
+    CHECK(delivered.size() == 1);
+}
+
+void test_traffic_router_fec_avoids_last_video_link() {
+    RouterEnv env;
+    env.add_link(0);
+    env.add_link(1);
+    env.confirm_link(0, 100u);
+    env.confirm_link(1, 100u);
+    env.clear_sent();
+
+    const uint8_t payload[4] = {1, 2, 3, 4};
+    for (uint32_t i = 0; i < 4; ++i) {
+        CHECK(env.router.route_video_tx(payload, sizeof(payload),
+                                       static_cast<uint64_t>(i) * 1'000'000ULL) ==
+              TrafficRouter::TxResult::kOk);
+    }
+    CHECK(env.router.next_video_seq() == 4);
+    CHECK(env.link(0).sent.size() == 3);
+    CHECK(env.link(1).sent.size() == 2);
+
+    std::array<uint8_t, 4> video_links{};
+    uint32_t video_count = 0;
+    uint32_t fec_count = 0;
+    uint8_t fec_link = 0xFF;
+    const auto scan = [&](FakeTransport& t) {
+        for (const auto& bytes : t.sent) {
+            PacketView v{};
+            CHECK(multipath::packet_decode(bytes.data(), bytes.size(), v));
+            if (v.common_header.type == PacketType::VIDEO) {
+                CHECK(v.common_header.type_seq < video_links.size());
+                if (v.common_header.type_seq < video_links.size())
+                    video_links[v.common_header.type_seq] = v.common_header.link_id;
+                ++video_count;
+            } else if (v.common_header.type == PacketType::FEC) {
+                ++fec_count;
+                fec_link = v.common_header.link_id;
+                CHECK(v.fec_header.has_value());
+                if (v.fec_header.has_value()) {
+                    CHECK(v.fec_header->base_seq == 0);
+                    CHECK(v.fec_header->packet_count == 4);
+                }
+            }
+        }
+    };
+    scan(env.link(0));
+    scan(env.link(1));
+
+    CHECK(video_count == 4);
+    CHECK(fec_count == 1);
+    CHECK(video_links[0] == 0);
+    CHECK(video_links[1] == 1);
+    CHECK(video_links[2] == 0);
+    CHECK(video_links[3] == 1);
+    CHECK(fec_link != video_links[3]);
+    CHECK(fec_link == 0);
+}
+
+void test_traffic_router_single_link_fec_fallback() {
+    RouterEnv env;
+    env.add_link(0);
+    env.confirm_link(0, 100u);
+    env.clear_sent();
+
+    const uint8_t payload[2] = {7, 8};
+    for (uint32_t i = 0; i < 4; ++i) {
+        CHECK(env.router.route_video_tx(payload, sizeof(payload),
+                                       static_cast<uint64_t>(i) * 1'000'000ULL) ==
+              TrafficRouter::TxResult::kOk);
+    }
+    CHECK(env.router.next_video_seq() == 4);
+    CHECK(env.link(0).sent.size() == 5);
+
+    uint32_t video_count = 0;
+    uint32_t fec_count = 0;
+    for (const auto& bytes : env.link(0).sent) {
+        PacketView v{};
+        CHECK(multipath::packet_decode(bytes.data(), bytes.size(), v));
+        CHECK(v.common_header.link_id == 0);
+        if (v.common_header.type == PacketType::VIDEO) ++video_count;
+        if (v.common_header.type == PacketType::FEC) ++fec_count;
+    }
+    CHECK(video_count == 4);
+    CHECK(fec_count == 1);
+}
+
+void test_traffic_router_empty_links() {
+    RouterEnv env;
+    env.add_link(0);
+    env.clear_sent();
+
+    const std::string payload = "ctrl-no-link";
+    uint8_t buf[multipath::MAX_UDP_PAYLOAD] = {};
+    std::size_t len = 0;
+    make_encoded_ctrl(buf, sizeof(buf), 0, 100u, 1, payload, len);
+    CHECK(!env.router.route_ctrl_tx(buf, static_cast<uint16_t>(len)));
+
+    const uint8_t video_data[1] = {0xAA};
+    CHECK(env.router.route_video_tx(video_data, sizeof(video_data), 0) ==
+          TrafficRouter::TxResult::kFailed);
+    CHECK(env.router.next_video_seq() == 0);
+    CHECK(env.link(0).sent.empty());
+}
+
+void test_traffic_router_video_fec_failure_result() {
+    RouterEnv env;
+    env.add_link(0);
+    env.confirm_link(0, 100u);
+    env.clear_sent();
+    env.link(0).fail_fec = true;
+
+    const uint8_t payload[1] = {0x42};
+    for (uint32_t i = 0; i < 3; ++i) {
+        CHECK(env.router.route_video_tx(payload, sizeof(payload),
+                                       static_cast<uint64_t>(i) * 1'000'000ULL) ==
+              TrafficRouter::TxResult::kOk);
+    }
+    CHECK(env.router.route_video_tx(payload, sizeof(payload), 3'000'000ULL) ==
+          TrafficRouter::TxResult::kVideoOkFecFailed);
+    CHECK(env.router.next_video_seq() == 4);
+    CHECK(env.link(0).sent.size() == 4);
+}
+
+void test_traffic_router_reset_state() {
+    RouterEnv env;
+    env.add_link(0);
+    env.add_link(1);
+    env.confirm_link(0, 100u);
+    env.confirm_link(1, 100u);
+    env.clear_sent();
+
+    const uint8_t payload[3] = {1, 2, 3};
+    for (uint32_t i = 0; i < 3; ++i) {
+        CHECK(env.router.route_video_tx(payload, sizeof(payload),
+                                       static_cast<uint64_t>(i) * 1'000'000ULL) ==
+              TrafficRouter::TxResult::kOk);
+    }
+    CHECK(env.router.next_video_seq() == 3);
+
+    env.router.reset();
+    CHECK(env.router.next_video_seq() == 0);
+    env.clear_sent();
+
+    // First post-reset packet uses seq 0 and link 0 (cursor reset), and does
+    // not complete an FEC group (pending group state was cleared).
+    CHECK(env.router.route_video_tx(payload, sizeof(payload), 0) ==
+          TrafficRouter::TxResult::kOk);
+    CHECK(env.router.next_video_seq() == 1);
+    CHECK(env.link(0).sent.size() == 1);
+    CHECK(env.link(1).sent.size() == 0);
+    {
+        PacketView v{};
+        CHECK(multipath::packet_decode(env.link(0).sent[0].data(),
+                                       env.link(0).sent[0].size(), v));
+        CHECK(v.common_header.type == PacketType::VIDEO);
+        CHECK(v.common_header.type_seq == 0);
+        CHECK(v.common_header.link_id == 0);
+    }
+
+    // Three more packets complete a fresh FEC group and emit one FEC packet.
+    for (uint32_t i = 1; i < 4; ++i) {
+        CHECK(env.router.route_video_tx(payload, sizeof(payload),
+                                       static_cast<uint64_t>(i) * 1'000'000ULL) ==
+              TrafficRouter::TxResult::kOk);
+    }
+    CHECK(env.router.next_video_seq() == 4);
+    CHECK(env.link(0).sent.size() == 3);
+    CHECK(env.link(1).sent.size() == 2);
+    uint32_t fec_count = 0;
+    for (const auto& bytes : env.link(0).sent) {
+        PacketView v{};
+        CHECK(multipath::packet_decode(bytes.data(), bytes.size(), v));
+        if (v.common_header.type == PacketType::FEC) ++fec_count;
+    }
+    for (const auto& bytes : env.link(1).sent) {
+        PacketView v{};
+        CHECK(multipath::packet_decode(bytes.data(), bytes.size(), v));
+        if (v.common_header.type == PacketType::FEC) ++fec_count;
+    }
+    CHECK(fec_count == 1);
+}
+
 }  // namespace
 
 int main() {
@@ -2798,6 +3094,14 @@ int main() {
     run("parameter and max payload validation", test_ctrl_send_parameter_validation);
     run("zero-length payload rejected", test_ctrl_send_zero_length_payload_rejected);
     run("end-to-end A dual-send -> B dedup", test_ctrl_send_end_to_end_dedup);
+
+    section("12. TrafficRouter integration (P4)");
+    run("CTRL RX dispatch and non-CTRL types", test_traffic_router_ctrl_rx_dispatch);
+    run("dual-link FEC avoids last video link", test_traffic_router_fec_avoids_last_video_link);
+    run("single-link FEC fallback", test_traffic_router_single_link_fec_fallback);
+    run("empty link guard", test_traffic_router_empty_links);
+    run("video OK but FEC failed result", test_traffic_router_video_fec_failure_result);
+    run("reset clears router and FEC state", test_traffic_router_reset_state);
 
     std::printf("\n%d/%d checks passed\n", g_checks - g_failed, g_checks);
     return g_failed == 0 ? 0 : 1;
