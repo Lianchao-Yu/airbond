@@ -14,9 +14,9 @@ namespace multipath
     constexpr std::size_t COMMON_HEADER_SIZE = 13;
     constexpr std::size_t FEC_HEADER_SIZE = 7;
     constexpr std::size_t PROBE_ACK_PAYLOAD_SIZE = sizeof(uint32_t); // echoed_session_id (big-endian)
-    constexpr std::size_t MAX_FEC_GROUP_SIZE = 4;
     constexpr std::size_t MAX_CTRL_PAYLOAD = MAX_UDP_PAYLOAD - COMMON_HEADER_SIZE;
     constexpr std::size_t MAX_VIDEO_PAYLOAD = MAX_UDP_PAYLOAD - COMMON_HEADER_SIZE - FEC_HEADER_SIZE;
+    constexpr std::size_t MAX_FEC_PAYLOAD = MAX_UDP_PAYLOAD - COMMON_HEADER_SIZE - FEC_HEADER_SIZE;
 
     enum class PacketType : uint8_t
     {
