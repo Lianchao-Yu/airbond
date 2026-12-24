@@ -668,6 +668,4 @@ namespace multipath
         out = links_[link_id].status.state;
         return true;
     }
-
-
 } // namespace multipath
