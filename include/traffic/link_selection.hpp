@@ -31,4 +31,6 @@ namespace multipath
 
     SelectedLinks select_non_down_links(const LinkSnapShot &links_in);
 
+    SelectedLinks select_non_down_links(const LinkManager &lm) noexcept;
+
 }

@@ -2,12 +2,16 @@
 
 namespace multipath
 {
-    ControlEngine::ControlEngine(LinkManager &lm, bool fallback_all_down, HandleCtrlData on_deliver) noexcept
+    ControlEngine::ControlEngine(LinkManager &lm, bool fallback_all_down, HandleCtrlData on_deliver,
+                                 bool auto_register_handler) noexcept
         : lm_(lm), fallback_all_down_(fallback_all_down),
         on_deliver_(on_deliver)
     {
-        lm_.set_packet_handler([this](uint8_t link_id, const PacketView &packet)
-                               { on_recv_ctrl(link_id, packet); }); //regist callback funtion to handle control packet
+        if (auto_register_handler)
+        {
+            lm_.set_packet_handler([this](uint8_t link_id, const PacketView &packet)
+                                   { on_recv_ctrl(link_id, packet); }); //regist callback funtion to handle control packet
+        }
     }
 
     void ControlEngine::on_recv_ctrl(uint8_t link_id, const PacketView &packet)

@@ -14,7 +14,8 @@ namespace multipath
     public:
         explicit ControlEngine(LinkManager &lm,
                                bool fallback_all_down = true,
-                               HandleCtrlData on_deliver = nullptr) noexcept;
+                               HandleCtrlData on_deliver = nullptr,
+                               bool auto_register_handler = true) noexcept;
         bool send_ctrl(const uint8_t *payload, std::size_t len);
         void on_recv_ctrl(uint8_t link_id, const PacketView &packet); // de-duplicate packet and deliver data
 

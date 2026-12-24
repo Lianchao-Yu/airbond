@@ -25,4 +25,16 @@ namespace multipath
         }
         return out;
     }
+
+    SelectedLinks select_non_down_links(const LinkManager &lm) noexcept
+    {
+        LinkSnapShot snapshot{};
+        for (uint8_t id = 0; id < MAX_LINKS; ++id)
+        {
+            LinkState state{};
+            if (!lm.get_link_state(id, state)) continue;
+            snapshot.links[snapshot.count++] = LinkStateInfo{id, state};
+        }
+        return select_non_down_links(snapshot);
+    }
 }
