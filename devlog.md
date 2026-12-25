@@ -2,8 +2,8 @@
 
 ## Status
 
-Phase: **P2 complete** — P2.1–P2.6 + P2.8 done (P2.7 deferred to P5); 1214 checks pass.
-Last commit: `92d49b0 feat(P2.6): support multi-link probing in link_manager_demo`
+Phase: **P3 core complete; P4 in progress** — P3 ControlEngine/DedupWindow/link selection and P4 TrafficRouter + TX FEC + integration tests are in place; 9890 checks pass.
+Last commit: `5f53204 feat(P4): implement TrafficRouter and integration tests`
 
 ## 2026-12-12
 
@@ -105,10 +105,46 @@ Last commit: `92d49b0 feat(P2.6): support multi-link probing in link_manager_dem
 | P2.8 failover | Active disconnect PC Wi-Fi ~10s: eth0 stayed Active 188/188 loss 0%; wlan0 Degraded → Down → after reconnect Degraded → Active once loss/jitter thresholds met |
 | Tooling/Docs | `link_manager_demo` roles prober/responder + `--links` multi-link; `How2Test.md`, `Phase/p2.md` updated |
 
+## 2026-12-23
+
+| Item | Result |
+|---|---|
+| P3 Control Engine | `DedupWindow`: 64-entry sliding window with 32-bit wrap comparison, duplicate/old rejection, O(1) `accept()`/`reset()` |
+| ControlEngine | `on_recv_ctrl()` validates CTRL session/length/payload, syncs `peer_session_id`, resets dedup on peer restart, delivers via `on_deliver_`; `send_ctrl()` fans out non-Down links and increments `ctrl_seq_` once per send |
+| Handler ownership switch | `ControlEngine` constructor gains `auto_register_handler = true`; integration with `TrafficRouter` constructs it with `false` so `TrafficRouter` owns the single `LinkManager` handler |
+| Link selection | `LinkStateInfo` / `SelectedLinks` / `LinkSnapShot`; `select_non_down_links()` accepts snapshot or `LinkManager` and returns Active/Degraded links |
+| P3 Tests | sections 9–11: DedupWindow wrap/offset/reference model, ControlEngine receive/dedup/session restart, send_ctrl fan-out/state filter/failure/validation/end-to-end; 9686/9686 checks passed, `-Werror` clean, ctest 1/1 |
+| Docs | `DedupWindow` algorithm documented in English; `Phase/p3.md` added |
+
+## 2026-12-24
+
+| Item | Result |
+|---|---|
+| P4 framework | `include/traffic/tx_fec.hpp`, `tx_fec.cpp`, `video_queue.hpp`, `video_queue.cpp`, `TrafficRouter.hpp`, `TrafficRouter.cpp` |
+| FEC TX | 4+1 XOR group assembly with 5 ms default timeout; validates payload length/group size; tracks group metadata (`base_seq`, `packet_count`, `xor_len`, `parity_len`, `xor_data`); outputs `FEC_Pkt` on group completion |
+| VideoQueue | Fixed 64-slot ring queue; constructor clamps active capacity to `[1, 64]`, initialises head/tail/count to 0; push/pop/reset/reset state ownership fixed |
+| TrafficRouter | Thin glue owning `LinkManager` handler; refs `lm_`/`ctrl_`/`fec_`; RX `route_rx(PacketView)` dispatches CTRL to `ControlEngine`, VIDEO/FEC reserved; TX `route_ctrl_tx` fan-outs to non-Down links, `route_video_tx` round-robins video, feeds FEC TX, sends parity avoiding last video link with single-link fallback |
+| TxResult | `TrafficRouter::TxResult { kFailed, kOk, kVideoOkFecFailed }` distinguishes VIDEO sent + FEC failure from VIDEO failure |
+| Protocol constant | `MAX_FEC_GROUP_SIZE = 4` added to `include/protocal/protocal.hpp`, restoring full rebuild |
+| P4 Tests | section 12: CTRL RX dispatch, dual-link FEC avoidance, single-link FEC fallback, empty link guard, VIDEO OK / FEC failed result, reset state; total 9890/9890 checks passed, ctest 1/1, `-Werror` clean |
+| Docs | `Phase/p4.md` added |
+
+## 2026-12-25
+
+| Item | Result |
+|---|---|
+| 5-minute real UDP test | WSL2 loopback `127.0.0.1:19001/19002` with real `UdpTransport` + `TrafficRouter`; 300 s, 11996 VIDEO packets sent/ok, 2999 FEC packets, 0 failures |
+| Capture | tcpdump on `lo` captured 20997 UDP packets (11996 VIDEO, 2999 FEC, 6002 PROBE), 0 kernel drops; responder received identical counts |
+| Protocol audit | 119960 per-packet field/length checks, 0 errors: big-endian `session_id`, `payload_length` 8/15, `link_id`↔port mapping, FEC `base_seq`, `packet_count=4`, `length_xor`, XOR parity data |
+| FEC avoidance | 2999/2999 full groups sent FEC on a port different from the group's last VIDEO packet |
+| VIDEO scheduling finding | Within each 4-packet group VIDEO alternates ports; across FEC group boundaries 2998 adjacent VIDEO transitions reused the same port because FEC `pick_link()` also advances `wrr_cursor_`. Port totals still balanced: 5998/5998 |
+| Test caveat | FEC default group timeout is 5 ms; a single VIDEO every 100 ms resets the partial group every time. The 5-minute run used 4-packet bursts per 100 ms within the timeout to produce FEC groups |
+
 ## Next
 
-- ~~P2.6 链路状态机 / 丢包率/RTT/jitter 判定 + 恢复迟滞~~
-- ~~P2.8 集成与故障测试（netem + Pi↔WSL 双链路断链恢复）~~
-- P2.7 批量 I/O（sendmmsg/recvmmsg）：延后至 P5 性能优化
-- **P3 Control Engine**：控制流多链路冗余发送、64-bit 去重、旧包过滤、控制流优先队列与预算、弱网对比实验
+- P4 remaining: RX FEC reordering/XOR recovery (32 active groups, 25 ms/16-packet limits), WRR/dynamic weights, pacing, bounded send queue, real video integration and standalone FEC/VideoQueue tests
+- P4 cleanup decision: FEC `pick_link()` currently shares `wrr_cursor_` with VIDEO scheduling, causing cross-group VIDEO port repeats (2998 inter-group transitions in the 5-minute run)
+- P3 remaining: control priority queue/send budget and weak-network comparison experiments; `fallback_all_down_` is stored but not yet used by `send_ctrl()`
+- P5: CLI + Unix Domain Socket status snapshot, `sendmmsg`/`recvmmsg` (including deferred P2.7), performance optimization
+- P6/P7: Buildroot firmware deployment, system/long-run tests, README/deployment docs and Release
 
