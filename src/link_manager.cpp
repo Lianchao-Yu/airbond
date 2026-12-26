@@ -132,9 +132,11 @@ namespace multipath
      * @brief Add a new link to the LinkManager.
      * @param link_id The ID of the link to add.
      * @param transport A unique pointer to the transport to associate with the link.
+     * @param caps Static capability bitmap for the link.
      * @return true if the link was added successfully; false otherwise.
      */
-    bool LinkManager::add_link(uint8_t link_id, std::unique_ptr<Transport> transport)
+    bool LinkManager::add_link(uint8_t link_id, std::unique_ptr<Transport> transport,
+                               uint8_t caps)
     {
 
         // 1. Validate link_id and transport pointer, and check if the link slot is already occupied.
@@ -168,6 +170,7 @@ namespace multipath
             errno = err;
             return false;
         }
+        links_[link_id].caps = caps;
         return true;
     }
 
@@ -200,6 +203,7 @@ namespace multipath
         slot.transport->close();
         slot.transport.reset();
         slot = LinkSlot{};
+        slot.caps = kCapNone;
         return true;
     }
 
@@ -245,8 +249,10 @@ namespace multipath
             errno = EINVAL;
             return false;
         }
-        // 2. Retrieve the link status.
-        out = links_[link_id].status;
+        // 2. Retrieve the link status snapshot.
+        LinkStatus snap = links_[link_id].status;
+        snap.caps = links_[link_id].caps;
+        out = snap;
         return true;
     }
 

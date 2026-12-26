@@ -15,6 +15,15 @@ namespace multipath {
 /// @brief Health state of a logical link.
 enum class LinkState { Down = 0, Degraded = 1, Active = 2 };
 
+/// @brief Static per-link capability bitmap.
+enum LinkCap : uint8_t {
+    kCapNone  = 0,
+    kCapCtrl  = 1 << 0,
+    kCapVideo = 1 << 1,
+    kCapFec   = 1 << 2,
+    kCapAll   = kCapCtrl | kCapVideo | kCapFec,
+};
+
 /// @brief Probe scheduling, EWMA smoothing and state thresholds.
 struct ProbeConfig {
     uint64_t probe_interval_ns = 100'000'000ULL; ///< Must be > 0.
@@ -44,8 +53,11 @@ struct LinkStatus {
     uint64_t acks_received = 0;
     uint64_t probes_lost = 0;
     uint64_t duplicate_acks = 0; ///< PROBE_ACKs with no matching pending probe.
+    uint8_t caps = kCapNone;     ///< Static capability bitmap reported by LinkManager.
     // uint64_t stale_probes = 0;   ///< Old/duplicate PROBEs rejected by sequence check.
 };
+
+using LinkSnapshot = LinkStatus;
 
 /// @brief Manages up to MAX_LINKS links with a single-threaded epoll/timerfd loop.
 ///
@@ -69,9 +81,11 @@ public:
     /// @brief Register a transport under a logical Link ID.
     /// @param link_id ID in [0, MAX_LINKS); slot must be unused.
     /// @param transport Non-null transport; ownership is transferred to the manager.
+    /// @param caps Static capability bitmap for this link.
     /// @return true on success; false otherwise (errno preserved when possible).
     /// @note Call before run().
-    bool add_link(uint8_t link_id, std::unique_ptr<Transport> transport);
+    bool add_link(uint8_t link_id, std::unique_ptr<Transport> transport,
+                  uint8_t caps = kCapAll);
 
     /// @brief Remove a registered link and release its transport.
     /// @param link_id Link ID in [0, MAX_LINKS); slot must be registered.
@@ -165,6 +179,7 @@ private:
         uint32_t peer_session_id = 0;
         // uint32_t peer_probe_seq = 0;
         bool has_peer = false; ///< Set by a valid PROBE_ACK only.
+        uint8_t caps = kCapNone; ///< Static link capability bitmap.
     };
 
     void on_readable(uint8_t link_id);

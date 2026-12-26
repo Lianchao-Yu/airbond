@@ -1609,6 +1609,63 @@ void test_linkmanager_remove_link_and_get_state() {
     CHECK(!lm.remove_link(1));
 }
 
+void test_linkmanager_link_caps() {
+    CHECK(multipath::kCapNone == 0);
+    CHECK(multipath::kCapCtrl == 1);
+    CHECK(multipath::kCapVideo == 2);
+    CHECK(multipath::kCapFec == 4);
+    CHECK(multipath::kCapAll == 7);
+
+    LinkManager lm(0x1234u, probe_cfg_ms(1, 10000));
+
+    // Default add_link keeps existing callers working and exports kCapAll.
+    FakeTransport* t0 = add_fake_link(lm, 0);
+    (void)t0;
+    multipath::LinkSnapshot default_snap{};
+    CHECK(lm.get_link_status(0, default_snap));
+    CHECK(default_snap.caps == multipath::kCapAll);
+
+    // Explicit caps are stored in the slot and exported via snapshot.
+    auto t1 = std::make_unique<FakeTransport>();
+    FakeTransport* raw1 = t1.get();
+    CHECK(lm.add_link(1, std::move(t1),
+                      static_cast<uint8_t>(multipath::kCapVideo |
+                                           multipath::kCapFec)));
+    LinkStatus explicit_snap{};
+    CHECK(lm.get_link_status(1, explicit_snap));
+    CHECK(explicit_snap.caps ==
+          static_cast<uint8_t>(multipath::kCapVideo | multipath::kCapFec));
+
+    // Static caps do not change probing/link state.
+    LinkState state = LinkState::Active;
+    CHECK(lm.get_link_state(1, state));
+    CHECK(state == LinkState::Down);
+    sleep_tick(1);
+    lm.on_timer();
+    send_probe_ack(lm, last_probe_seq(*raw1), 1, 0xAAAAu, 0x1234u);
+    CHECK(lm.get_link_state(1, state));
+    CHECK(state == LinkState::Active);
+    CHECK(lm.get_link_status(1, explicit_snap));
+    CHECK(explicit_snap.caps ==
+          static_cast<uint8_t>(multipath::kCapVideo | multipath::kCapFec));
+
+    // remove_link resets the slot's caps; re-adding uses the requested caps.
+    CHECK(lm.remove_link(1));
+    errno = 0;
+    CHECK(!lm.get_link_status(1, explicit_snap));
+    CHECK(errno == EINVAL);
+    CHECK(explicit_snap.caps ==
+          static_cast<uint8_t>(multipath::kCapVideo | multipath::kCapFec));
+
+    auto t1b = std::make_unique<FakeTransport>();
+    CHECK(lm.add_link(1, std::move(t1b), multipath::kCapCtrl));
+    LinkStatus readded{};
+    CHECK(lm.get_link_status(1, readded));
+    CHECK(readded.caps == multipath::kCapCtrl);
+    CHECK(lm.remove_link(1));
+    CHECK(lm.remove_link(0));
+}
+
 // ================================================================ 9. DedupWindow (P3 control dedup)
 
 static_assert(noexcept(std::declval<DedupWindow&>().accept(0u)),
@@ -3081,6 +3138,7 @@ int main() {
     run("RTT/jitter degrade and recover", test_linkmanager_rtt_jitter_thresholds);
     run("packet routing and PROBE reply", test_linkmanager_routing_and_probe_reply);
     run("remove link and get link state", test_linkmanager_remove_link_and_get_state);
+    run("link caps storage and reset", test_linkmanager_link_caps);
 
     section("9. DedupWindow accept boundaries (P3)");
     run("initial state, first accept and reset", test_dedup_initial_state_and_reset);
