@@ -148,3 +148,5 @@ Last commit: `5f53204 feat(P4): implement TrafficRouter and integration tests`
 - P5: CLI + Unix Domain Socket status snapshot, `sendmmsg`/`recvmmsg` (including deferred P2.7), performance optimization
 - P6/P7: Buildroot firmware deployment, system/long-run tests, README/deployment docs and Release
 
+TODO:
+1. Upgrade the traffic router(p4), adding a weight-based transmission in each links.

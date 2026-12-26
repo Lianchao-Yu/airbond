@@ -15,7 +15,7 @@ namespace multipath
     {
     public:
         using DataRxFn = std::function<void(const PacketView &packet)>;
-
+        
         /// Owns the LinkManager packet callback and dispatches all traffic types.
         explicit TrafficRouter(LinkManager &lm) noexcept;
         ~TrafficRouter() noexcept;
@@ -88,7 +88,7 @@ namespace multipath
 
         LinkManager &lm_;
 
-        DataRxFn data_rx_fn_ = nullptr;
+        DataRxFn data_rx_fn_ = nullptr;  //upper layer callback function
 
         uint32_t ctrl_seq_ = 0;
         DedupWindow ctrl_dedup_{};

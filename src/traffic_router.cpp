@@ -21,8 +21,7 @@ namespace multipath
         PacketView view{};
         if (!packet_decode(encoded_pkt, len, view) ||
             view.common_header.type != PacketType::CTRL)
-            return false;
-
+            return false; 
         PacketSend packet{};
         packet.common_header = view.common_header;
         packet.data = view.payload;
@@ -83,7 +82,7 @@ namespace multipath
         if (links.count == 0)
             return false;
 
-        const uint8_t link_id = pick_link(links, false);
+        const uint8_t link_id = pick_link(links, false); //一个包选一次link
         if (link_id == 0xFF)
             return false;
 
