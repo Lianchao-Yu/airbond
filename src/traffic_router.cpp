@@ -1,10 +1,10 @@
 #include "traffic/TrafficRouter.hpp"
+#include <utility>
 
 namespace multipath
 {
-    TrafficRouter::TrafficRouter(LinkManager &lm,
-                                 ControlEngine &ctrl) noexcept
-        : lm_(lm), ctrl_(ctrl)
+    TrafficRouter::TrafficRouter(LinkManager &lm) noexcept
+        : lm_(lm)
     {
         lm_.set_packet_handler([this](uint8_t, const PacketView &packet)
                                { route_rx(packet); });
@@ -27,15 +27,42 @@ namespace multipath
         packet.common_header = view.common_header;
         packet.data = view.payload;
         packet.data_size = view.common_header.payload_length;
+        return send_ctrl_packet(packet);
+    }
 
+    bool TrafficRouter::send_ctrl(const uint8_t *payload,
+                                  std::size_t len) noexcept
+    {
+        if (len == 0 || payload == nullptr || len > MAX_CTRL_PAYLOAD)
+            return false;
+        if (lm_.session_id() == 0)
+            return false;
+
+        PacketSend packet{};
+        packet.common_header = CommonHeader{PROTOCOL_VERSION, PacketType::CTRL,
+                                            ctrl_seq_, 0, lm_.session_id(),
+                                            static_cast<uint16_t>(len)};
+        packet.data = payload;
+        packet.data_size = len;
+
+        // Advance the CTRL sequence only after at least one link sends it.
+        if (!send_ctrl_packet(packet))
+            return false;
+        ++ctrl_seq_;
+        return true;
+    }
+
+    bool TrafficRouter::send_ctrl_packet(const PacketSend &packet) noexcept
+    {
         // Control packets fan out to every non-Down link with kCapCtrl.
         const SelectedLinks links =
             select_links(lm_, static_cast<uint8_t>(kCapCtrl));
         bool sent_any = false;
         for (uint8_t i = 0; i < links.count; ++i)
         {
-            packet.common_header.link_id = links.links[i];
-            if (lm_.send_packet(links.links[i], packet))
+            PacketSend out = packet;
+            out.common_header.link_id = links.links[i];
+            if (lm_.send_packet(links.links[i], out))
                 sent_any = true;
         }
         return sent_any;
@@ -114,24 +141,47 @@ namespace multipath
         switch (packet.common_header.type)
         {
         case PacketType::CTRL:
-            // CTRL stays on ControlEngine; return true even if it drops the packet.
-            ctrl_.on_recv_ctrl(packet.common_header.link_id, packet);
+        {
+            // Validate CTRL before checking session/dedup state.
+            const uint32_t len = packet.common_header.payload_length;
+            if (len == 0 || len > MAX_CTRL_PAYLOAD || packet.payload == nullptr)
+                return true;
+            if (!data_rx_fn_)
+                return true;
+
+            const uint32_t packet_sid = packet.common_header.session_id;
+            if (packet_sid == 0)
+                return true;
+
+            // Sync peer session changes and restart CTRL dedup on a new session.
+            const uint32_t link_id = packet.common_header.link_id;
+            const uint32_t known_sid = lm_.peer_session_id(link_id);
+            if (known_sid != 0 && known_sid != peer_session_id_)
+            {
+                peer_session_id_ = known_sid;
+                ctrl_dedup_.reset();
+            }
+            if (packet_sid != peer_session_id_)
+                return true;
+
+            if (ctrl_dedup_.accept(packet.common_header.type_seq))
+                data_rx_fn_(packet);
             return true;
+        }
         case PacketType::VIDEO:
         case PacketType::FEC:
             // VIDEO/FEC are optional upper-layer callbacks; missing handler is a safe no-op.
-            if (data_rx_fn_ != nullptr)
-                data_rx_fn_(data_rx_ctx_, packet);
+            if (data_rx_fn_)
+                data_rx_fn_(packet);
             return true;
         default:
             return false;
         }
     }
 
-    void TrafficRouter::set_data_rx_handler(DataRxFn fn, void *ctx) noexcept
+    void TrafficRouter::set_data_rx_handler(DataRxFn fn) noexcept
     {
-        data_rx_fn_ = fn;
-        data_rx_ctx_ = ctx;
+        data_rx_fn_ = std::move(fn);
     }
 
     uint8_t TrafficRouter::pick_link(const SelectedLinks &links,
@@ -183,8 +233,11 @@ namespace multipath
 
     void TrafficRouter::reset() noexcept
     {
-        // Keep the handler registration; reset scheduling state only.
+        // Keep the handler registration; reset routing and control state only.
         wrr_cursor_ = 0;
         last_video_link_ = 0xFF;
+        ctrl_seq_ = 0;
+        ctrl_dedup_.reset();
+        peer_session_id_ = 0;
     }
 }

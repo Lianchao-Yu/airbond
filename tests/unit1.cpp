@@ -13,7 +13,6 @@
 #include "linkmanager/dedup_window.hpp"
 #include "linkmanager/link_manager.hpp"
 #include "protocal/protocal.hpp"
-#include "traffic/control_engine.hpp"
 #include "traffic/TrafficRouter.hpp"
 #include "traffic/tx_fec.hpp"
 #include "transport/transport.hpp"
@@ -43,10 +42,8 @@
 
 namespace {
 
-using multipath::ControlEngine;
 using multipath::DedupWindow;
 using multipath::FEC;
-using multipath::HandleCtrlData;
 using multipath::CommonHeader;
 using multipath::FecHeader;
 using multipath::LinkManager;
@@ -2064,7 +2061,7 @@ void test_dedup_reference_model() {
     }
 }
 
-// ================================================================ 10. ControlEngine::on_recv_ctrl (P3)
+// ================================================================ 10. TrafficRouter CTRL RX (P3)
 
 constexpr uint32_t kCtrlTestLocalSession = 0x1234u;
 
@@ -2083,15 +2080,16 @@ PacketView make_ctrl_view(uint32_t session_id, uint32_t type_seq,
     return packet;
 }
 
-void send_ctrl_payload(ControlEngine& ctrl, uint32_t session_id, uint32_t seq,
-                       const std::string& payload, uint8_t link_id = 0) {
+void send_ctrl_payload(TrafficRouter& router, uint32_t session_id,
+                       uint32_t seq, const std::string& payload,
+                       uint8_t link_id = 0) {
     const uint8_t* data = payload.empty()
                               ? nullptr
                               : reinterpret_cast<const uint8_t*>(payload.data());
     const PacketView view = make_ctrl_view(
         session_id, seq, data, static_cast<uint16_t>(payload.size()),
         PacketType::CTRL, link_id);
-    ctrl.on_recv_ctrl(link_id, view);
+    router.route_rx(view);
 }
 
 // Drive a real LinkManager through PROBE -> PROBE_ACK so peer_session_id(link_id)
@@ -2109,20 +2107,20 @@ struct CtrlEnv {
     LinkManager lm;
     FakeTransport* transport;
     std::vector<std::string> delivered;
-    ControlEngine ctrl;
+    TrafficRouter router;
 
     explicit CtrlEnv(bool with_deliver = true)
         : lm(kCtrlTestLocalSession, probe_cfg_ms(1, 10000)),
           transport(add_fake_link(lm, 0)),
           delivered(),
-          ctrl(lm, true,
-               with_deliver
-                   ? HandleCtrlData([this](const uint8_t* payload, std::size_t len) {
-                         record(payload, len);
-                     })
-                   : HandleCtrlData{}) {}
+          router(lm) {
+        if (with_deliver) {
+            router.set_data_rx_handler([this](const PacketView& packet) {
+                record(packet.payload, packet.common_header.payload_length);
+            });
+        }
+    }
 
-    ~CtrlEnv() { lm.set_packet_handler(nullptr); }
     CtrlEnv(const CtrlEnv&) = delete;
     CtrlEnv& operator=(const CtrlEnv&) = delete;
 
@@ -2143,39 +2141,39 @@ void test_ctrl_normal_delivery_and_duplicates() {
     CtrlEnv env;
     env.set_peer(100);
 
-    send_ctrl_payload(env.ctrl, 100, 1, "first");
-    send_ctrl_payload(env.ctrl, 100, 2, "second");
+    send_ctrl_payload(env.router, 100, 1, "first");
+    send_ctrl_payload(env.router, 100, 2, "second");
     const std::vector<std::string> expected = {"first", "second"};
     CHECK(env.delivered == expected);
 
     // Duplicate copies must not be delivered again, even with different bytes.
-    send_ctrl_payload(env.ctrl, 100, 1, "dup-first");
-    send_ctrl_payload(env.ctrl, 100, 2, "dup-second");
+    send_ctrl_payload(env.router, 100, 1, "dup-first");
+    send_ctrl_payload(env.router, 100, 2, "dup-second");
     CHECK(env.delivered == expected);
 }
 
 void test_ctrl_out_of_order_and_old_packet_edges() {
     CtrlEnv ooo;
     ooo.set_peer(100);
-    send_ctrl_payload(ooo.ctrl, 100, 10, "ten");
-    send_ctrl_payload(ooo.ctrl, 100, 8, "eight");
+    send_ctrl_payload(ooo.router, 100, 10, "ten");
+    send_ctrl_payload(ooo.router, 100, 8, "eight");
     const std::vector<std::string> expected_ooo = {"ten", "eight"};
     CHECK(ooo.delivered == expected_ooo);
-    send_ctrl_payload(ooo.ctrl, 100, 8, "eight-again");
-    send_ctrl_payload(ooo.ctrl, 100, 10, "ten-again");
+    send_ctrl_payload(ooo.router, 100, 8, "eight-again");
+    send_ctrl_payload(ooo.router, 100, 10, "ten-again");
     CHECK(ooo.delivered == expected_ooo);
 
     // After seq 100: offset 63 (seq 37) is still in-window, offset 64 (36)
     // and older (35) are outside the window.
     CtrlEnv env;
     env.set_peer(100);
-    send_ctrl_payload(env.ctrl, 100, 100, "hundred");
-    send_ctrl_payload(env.ctrl, 100, 36, "offset-64");
+    send_ctrl_payload(env.router, 100, 100, "hundred");
+    send_ctrl_payload(env.router, 100, 36, "offset-64");
     CHECK(env.delivered == std::vector<std::string>({"hundred"}));
-    send_ctrl_payload(env.ctrl, 100, 37, "offset-63");
+    send_ctrl_payload(env.router, 100, 37, "offset-63");
     CHECK(env.delivered == std::vector<std::string>({"hundred", "offset-63"}));
-    send_ctrl_payload(env.ctrl, 100, 35, "offset-65");
-    send_ctrl_payload(env.ctrl, 100, 100, "dup-hundred");
+    send_ctrl_payload(env.router, 100, 35, "offset-65");
+    send_ctrl_payload(env.router, 100, 100, "dup-hundred");
     CHECK(env.delivered == std::vector<std::string>({"hundred", "offset-63"}));
 }
 
@@ -2183,19 +2181,19 @@ void test_ctrl_sequence_wrap() {
     CtrlEnv env;
     env.set_peer(100);
 
-    send_ctrl_payload(env.ctrl, 100, 0xFFFFFFFFu, "ffffffff");
-    send_ctrl_payload(env.ctrl, 100, 0u, "zero");
-    send_ctrl_payload(env.ctrl, 100, 1u, "one");
-    send_ctrl_payload(env.ctrl, 100, 0xFFFFFFFEu, "fffffffe");
+    send_ctrl_payload(env.router, 100, 0xFFFFFFFFu, "ffffffff");
+    send_ctrl_payload(env.router, 100, 0u, "zero");
+    send_ctrl_payload(env.router, 100, 1u, "one");
+    send_ctrl_payload(env.router, 100, 0xFFFFFFFEu, "fffffffe");
     const std::vector<std::string> expected = {
         "ffffffff", "zero", "one", "fffffffe"};
     CHECK(env.delivered == expected);
 
     // Replays of the wrapped sequences are all rejected.
-    send_ctrl_payload(env.ctrl, 100, 0xFFFFFFFFu, "dup");
-    send_ctrl_payload(env.ctrl, 100, 0u, "dup");
-    send_ctrl_payload(env.ctrl, 100, 1u, "dup");
-    send_ctrl_payload(env.ctrl, 100, 0xFFFFFFFEu, "dup");
+    send_ctrl_payload(env.router, 100, 0xFFFFFFFFu, "dup");
+    send_ctrl_payload(env.router, 100, 0u, "dup");
+    send_ctrl_payload(env.router, 100, 1u, "dup");
+    send_ctrl_payload(env.router, 100, 0xFFFFFFFEu, "dup");
     CHECK(env.delivered == expected);
 }
 
@@ -2207,35 +2205,32 @@ void test_ctrl_invalid_packets_are_dropped() {
     const uint8_t* data = reinterpret_cast<const uint8_t*>(payload.data());
     const uint16_t data_len = static_cast<uint16_t>(payload.size());
 
-    // Non-CTRL packet types (and an unknown type value) are ignored.
-    const PacketType non_ctrl[] = {PacketType::VIDEO, PacketType::FEC,
-                                   PacketType::PROBE, PacketType::PROBE_ACK};
-    for (PacketType type : non_ctrl) {
-        env.ctrl.on_recv_ctrl(0, make_ctrl_view(100, 1, data, data_len, type));
-    }
-    env.ctrl.on_recv_ctrl(
-        0, make_ctrl_view(100, 1, data, data_len, static_cast<PacketType>(0xFF)));
+    // Non-CTRL traffic is not handled by CTRL dispatch; VIDEO/FEC use data RX.
+    CHECK(!env.router.route_rx(
+        make_ctrl_view(100, 1, data, data_len, PacketType::PROBE)));
+    CHECK(!env.router.route_rx(
+        make_ctrl_view(100, 1, data, data_len, PacketType::PROBE_ACK)));
+    CHECK(!env.router.route_rx(
+        make_ctrl_view(100, 1, data, data_len, static_cast<PacketType>(0xFF))));
     CHECK(env.delivered.empty());
 
     // Session id 0, oversized payload_length, and len > 0 with null payload.
-    env.ctrl.on_recv_ctrl(0, make_ctrl_view(0, 1, data, data_len));
-    env.ctrl.on_recv_ctrl(
-        0, make_ctrl_view(100, 1, data,
-                          static_cast<uint16_t>(multipath::MAX_UDP_PAYLOAD + 1)));
-    env.ctrl.on_recv_ctrl(0, make_ctrl_view(100, 1, data,
-                                            static_cast<uint16_t>(0xFFFFu)));
-    env.ctrl.on_recv_ctrl(0, make_ctrl_view(100, 1, nullptr, data_len));
+    env.router.route_rx(make_ctrl_view(0, 1, data, data_len));
+    env.router.route_rx(make_ctrl_view(
+        100, 1, data, static_cast<uint16_t>(multipath::MAX_UDP_PAYLOAD + 1)));
+    env.router.route_rx(make_ctrl_view(100, 1, data, static_cast<uint16_t>(0xFFFFu)));
+    env.router.route_rx(make_ctrl_view(100, 1, nullptr, data_len));
     CHECK(env.delivered.empty());
 
     // None of the rejected packets consumed seq 1 (or changed session state).
-    send_ctrl_payload(env.ctrl, 100, 1, "ok");
+    send_ctrl_payload(env.router, 100, 1, "ok");
     CHECK(env.delivered == std::vector<std::string>({"ok"}));
 
     // len == 0 is invalid (CTRL requires 1..MAX_CTRL_PAYLOAD bytes): dropped,
     // and the rejected packet must not consume seq 2.
-    send_ctrl_payload(env.ctrl, 100, 2, std::string());
+    send_ctrl_payload(env.router, 100, 2, std::string());
     CHECK(env.delivered.size() == 1);
-    send_ctrl_payload(env.ctrl, 100, 2, "after-empty");
+    send_ctrl_payload(env.router, 100, 2, "after-empty");
     CHECK(env.delivered.size() == 2);
     CHECK(env.delivered[1] == "after-empty");
 
@@ -2243,11 +2238,11 @@ void test_ctrl_invalid_packets_are_dropped() {
     // rejected (hook semantics changed from MAX_UDP_PAYLOAD to MAX_CTRL_PAYLOAD).
     const std::string max_payload(
         static_cast<std::size_t>(multipath::MAX_CTRL_PAYLOAD), 'M');
-    send_ctrl_payload(env.ctrl, 100, 3, max_payload);
+    send_ctrl_payload(env.router, 100, 3, max_payload);
     CHECK(env.delivered.size() == 3);
     CHECK(env.delivered[2] == max_payload);
 
-    send_ctrl_payload(env.ctrl, 100, 4, std::string(
+    send_ctrl_payload(env.router, 100, 4, std::string(
         static_cast<std::size_t>(multipath::MAX_CTRL_PAYLOAD + 1), 'N'));
     CHECK(env.delivered.size() == 3);
 }
@@ -2255,8 +2250,8 @@ void test_ctrl_invalid_packets_are_dropped() {
 void test_ctrl_null_deliver_callback_is_dropped() {
     CtrlEnv env(false);
     env.set_peer(100);
-    send_ctrl_payload(env.ctrl, 100, 1, "no-callback");
-    send_ctrl_payload(env.ctrl, 100, 2, "no-callback");
+    send_ctrl_payload(env.router, 100, 1, "no-callback");
+    send_ctrl_payload(env.router, 100, 2, "no-callback");
     CHECK(env.delivered.empty());
 }
 
@@ -2265,57 +2260,57 @@ void test_ctrl_session_unconfirmed() {
     CHECK(env.lm.peer_session_id(0) == 0);
 
     // LinkManager has no confirmed peer yet: packets must not be delivered.
-    send_ctrl_payload(env.ctrl, 100, 1, "unconfirmed");
-    send_ctrl_payload(env.ctrl, 200, 1, "unconfirmed");
+    send_ctrl_payload(env.router, 100, 1, "unconfirmed");
+    send_ctrl_payload(env.router, 200, 1, "unconfirmed");
     CHECK(env.delivered.empty());
 
     // Confirming the link session lets the same seq through on first valid arrival.
     env.set_peer(100);
-    send_ctrl_payload(env.ctrl, 100, 1, "confirmed");
+    send_ctrl_payload(env.router, 100, 1, "confirmed");
     CHECK(env.delivered == std::vector<std::string>({"confirmed"}));
 
     // With a known link session, a mismatching packet session is still dropped.
     CtrlEnv wrong;
     wrong.set_peer(100);
-    send_ctrl_payload(wrong.ctrl, 200, 1, "wrong-sid");
+    send_ctrl_payload(wrong.router, 200, 1, "wrong-sid");
     CHECK(wrong.delivered.empty());
-    send_ctrl_payload(wrong.ctrl, 100, 1, "right-sid");
+    send_ctrl_payload(wrong.router, 100, 1, "right-sid");
     CHECK(wrong.delivered == std::vector<std::string>({"right-sid"}));
 }
 
 void test_ctrl_peer_restart_resets_dedup() {
     CtrlEnv env;
     env.set_peer(100);
-    send_ctrl_payload(env.ctrl, 100, 1, "old-session-seq1");
+    send_ctrl_payload(env.router, 100, 1, "old-session-seq1");
     CHECK(env.delivered == std::vector<std::string>({"old-session-seq1"}));
-    send_ctrl_payload(env.ctrl, 100, 1, "old-dup");
+    send_ctrl_payload(env.router, 100, 1, "old-dup");
     CHECK(env.delivered.size() == 1);
 
     // Peer restarts with a new session id; seq 1 must be accepted again.
     env.set_peer(200);
-    send_ctrl_payload(env.ctrl, 200, 1, "new-session-seq1");
+    send_ctrl_payload(env.router, 200, 1, "new-session-seq1");
     CHECK(env.delivered ==
           std::vector<std::string>({"old-session-seq1", "new-session-seq1"}));
-    send_ctrl_payload(env.ctrl, 200, 1, "new-dup");
+    send_ctrl_payload(env.router, 200, 1, "new-dup");
     CHECK(env.delivered.size() == 2);
 }
 
 void test_ctrl_stale_session_does_not_touch_window() {
     CtrlEnv env;
     env.set_peer(200);
-    send_ctrl_payload(env.ctrl, 200, 5, "five");
+    send_ctrl_payload(env.router, 200, 5, "five");
     CHECK(env.delivered == std::vector<std::string>({"five"}));
 
     // A packet from the old session must be dropped without resetting the window.
-    send_ctrl_payload(env.ctrl, 100, 6, "stale-six");
+    send_ctrl_payload(env.router, 100, 6, "stale-six");
     CHECK(env.delivered.size() == 1);
 
     // The window still contains seq 5, so a replay is rejected.
-    send_ctrl_payload(env.ctrl, 200, 5, "five-dup");
+    send_ctrl_payload(env.router, 200, 5, "five-dup");
     CHECK(env.delivered.size() == 1);
 
     // The stale seq 6 was never consumed by the old-session packet.
-    send_ctrl_payload(env.ctrl, 200, 6, "six");
+    send_ctrl_payload(env.router, 200, 6, "six");
     CHECK(env.delivered == std::vector<std::string>({"five", "six"}));
 }
 
@@ -2327,24 +2322,20 @@ void test_ctrl_duplicate_across_links_same_session() {
     confirm_peer_session(lm, *t1, 1, 100);
 
     std::vector<std::string> delivered;
-    ControlEngine ctrl(lm, true,
-                       [&delivered](const uint8_t* payload, std::size_t len) {
-                           if (len == 0) {
-                               delivered.emplace_back();
-                           } else {
-                               delivered.emplace_back(
-                                   reinterpret_cast<const char*>(payload), len);
-                           }
-                       });
+    TrafficRouter router(lm);
+    router.set_data_rx_handler([&delivered](const PacketView& packet) {
+        delivered.emplace_back(
+            reinterpret_cast<const char*>(packet.payload),
+            packet.common_header.payload_length);
+    });
 
     // Same (peer session, seq) arriving on two links is delivered once.
-    send_ctrl_payload(ctrl, 100, 7, "link0", 0);
-    send_ctrl_payload(ctrl, 100, 7, "link1", 1);
+    send_ctrl_payload(router, 100, 7, "link0", 0);
+    send_ctrl_payload(router, 100, 7, "link1", 1);
     CHECK(delivered == std::vector<std::string>({"link0"}));
 
-    send_ctrl_payload(ctrl, 100, 8, "link1-new", 1);
+    send_ctrl_payload(router, 100, 8, "link1-new", 1);
     CHECK(delivered == std::vector<std::string>({"link0", "link1-new"}));
-    lm.set_packet_handler(nullptr);
 }
 
 void test_ctrl_lm_handler_routes_to_engine() {
@@ -2361,10 +2352,11 @@ void test_ctrl_lm_handler_routes_to_engine() {
         100, 2, reinterpret_cast<const uint8_t*>(payload.data()),
         static_cast<uint16_t>(payload.size()), PacketType::VIDEO);
     CHECK(env.lm.recv_packet(0, video_view));
-    CHECK(env.delivered.size() == 1);
+    CHECK(env.delivered.size() == 2);
+    if (env.delivered.size() == 2) CHECK(env.delivered[1] == payload);
 }
 
-// ================================================================ 11. ControlEngine::send_ctrl (P3)
+// ================================================================ 11. TrafficRouter control TX (P3)
 
 ProbeConfig degraded_probe_cfg() {
     ProbeConfig cfg = probe_cfg_ms(1, 10000);
@@ -2376,14 +2368,15 @@ ProbeConfig degraded_probe_cfg() {
 struct SendCtrlEnv {
     LinkManager lm;
     std::array<FakeTransport*, multipath::MAX_LINKS> links{};
-    ControlEngine ctrl;
+    TrafficRouter router;
 
     explicit SendCtrlEnv(uint32_t session_id = kCtrlTestLocalSession,
                          ProbeConfig cfg = probe_cfg_ms(1, 10000),
-                         HandleCtrlData on_deliver = nullptr)
-        : lm(session_id, cfg), links{}, ctrl(lm, true, std::move(on_deliver)) {}
+                         TrafficRouter::DataRxFn on_deliver = nullptr)
+        : lm(session_id, cfg), links{}, router(lm) {
+        if (on_deliver) router.set_data_rx_handler(std::move(on_deliver));
+    }
 
-    ~SendCtrlEnv() { lm.set_packet_handler(nullptr); }
     SendCtrlEnv(const SendCtrlEnv&) = delete;
     SendCtrlEnv& operator=(const SendCtrlEnv&) = delete;
 
@@ -2460,7 +2453,7 @@ void test_ctrl_send_dual_active() {
     env.clear_sent();
 
     const std::string payload = "dual-active-payload";
-    CHECK(env.ctrl.send_ctrl(
+    CHECK(env.router.send_ctrl(
         reinterpret_cast<const uint8_t*>(payload.data()), payload.size()));
     CHECK(env.link(0).sent.size() == 1);
     CHECK(env.link(1).sent.size() == 1);
@@ -2483,7 +2476,7 @@ void test_ctrl_send_active_and_degraded() {
     env.clear_sent();
 
     const std::string payload = "active-and-degraded";
-    CHECK(env.ctrl.send_ctrl(
+    CHECK(env.router.send_ctrl(
         reinterpret_cast<const uint8_t*>(payload.data()), payload.size()));
     CHECK(env.link(0).sent.size() == 1);
     CHECK(env.link(1).sent.size() == 1);
@@ -2507,7 +2500,7 @@ void test_ctrl_send_sequence_monotonic() {
 
     for (int i = 0; i < 3; ++i) {
         const std::string payload = "seq-" + std::to_string(i);
-        CHECK(env.ctrl.send_ctrl(
+        CHECK(env.router.send_ctrl(
             reinterpret_cast<const uint8_t*>(payload.data()), payload.size()));
     }
     CHECK(env.link(0).sent.size() == 3);
@@ -2540,7 +2533,7 @@ void test_ctrl_send_state_filtering() {
     CHECK(active_down.lm.get_link_state(1, state));
     CHECK(state == LinkState::Down);
     active_down.clear_sent();
-    CHECK(active_down.ctrl.send_ctrl(data, payload.size()));
+    CHECK(active_down.router.send_ctrl(data, payload.size()));
     CHECK(active_down.link(0).sent.size() == 1);
     CHECK(active_down.link(1).sent.empty());
     if (active_down.link(0).sent.size() == 1) {
@@ -2559,7 +2552,7 @@ void test_ctrl_send_state_filtering() {
     CHECK(degraded_down.lm.get_link_state(1, state));
     CHECK(state == LinkState::Down);
     degraded_down.clear_sent();
-    CHECK(degraded_down.ctrl.send_ctrl(data, payload.size()));
+    CHECK(degraded_down.router.send_ctrl(data, payload.size()));
     CHECK(degraded_down.link(0).sent.size() == 1);
     CHECK(degraded_down.link(1).sent.empty());
     if (degraded_down.link(0).sent.size() == 1) {
@@ -2573,14 +2566,14 @@ void test_ctrl_send_state_filtering() {
     all_down.add_link(0);
     all_down.add_link(1);
     all_down.clear_sent();
-    CHECK(!all_down.ctrl.send_ctrl(data, payload.size()));
+    CHECK(!all_down.router.send_ctrl(data, payload.size()));
     CHECK(all_down.link(0).sent.empty());
     CHECK(all_down.link(1).sent.empty());
 
     // After a link becomes usable, the first successful send still uses seq 0.
     all_down.confirm_link(0, 100u);
     all_down.clear_sent();
-    CHECK(all_down.ctrl.send_ctrl(data, payload.size()));
+    CHECK(all_down.router.send_ctrl(data, payload.size()));
     CHECK(all_down.link(0).sent.size() == 1);
     CHECK(all_down.link(1).sent.empty());
     if (all_down.link(0).sent.size() == 1) {
@@ -2589,7 +2582,7 @@ void test_ctrl_send_state_filtering() {
 
     // No registered links at all: no packets, returns false.
     SendCtrlEnv empty;
-    CHECK(!empty.ctrl.send_ctrl(data, payload.size()));
+    CHECK(!empty.router.send_ctrl(data, payload.size()));
 }
 
 void test_ctrl_send_transport_failure() {
@@ -2605,7 +2598,7 @@ void test_ctrl_send_transport_failure() {
 
     // Link 0 send fails; link 1 must still be attempted and receive the packet.
     env.link(0).send_ok = false;
-    CHECK(env.ctrl.send_ctrl(data, payload.size()));
+    CHECK(env.router.send_ctrl(data, payload.size()));
     CHECK(env.link(0).sent.empty());
     CHECK(env.link(1).sent.size() == 1);
     if (env.link(1).sent.size() == 1) {
@@ -2617,14 +2610,14 @@ void test_ctrl_send_transport_failure() {
     // All sends fail: returns false, no packets, sequence not consumed.
     env.link(1).send_ok = false;
     env.clear_sent();
-    CHECK(!env.ctrl.send_ctrl(data, payload.size()));
+    CHECK(!env.router.send_ctrl(data, payload.size()));
     CHECK(env.link(0).sent.empty());
     CHECK(env.link(1).sent.empty());
 
     // Re-enabling link 1: next successful send uses seq 1 (not 2).
     env.link(1).send_ok = true;
     env.clear_sent();
-    CHECK(env.ctrl.send_ctrl(data, payload.size()));
+    CHECK(env.router.send_ctrl(data, payload.size()));
     CHECK(env.link(0).sent.empty());
     CHECK(env.link(1).sent.size() == 1);
     if (env.link(1).sent.size() == 1) {
@@ -2643,21 +2636,21 @@ void test_ctrl_send_parameter_validation() {
     const uint8_t byte = 0x42;
 
     // Null payload with len > 0: rejected, no packets, sequence not advanced.
-    CHECK(!env.ctrl.send_ctrl(nullptr, 1));
+    CHECK(!env.router.send_ctrl(nullptr, 1));
     CHECK(env.link(0).sent.empty());
     CHECK(env.link(1).sent.empty());
 
     // Oversized payloads: rejected, no packets, sequence not advanced.
-    CHECK(!env.ctrl.send_ctrl(&byte, multipath::MAX_CTRL_PAYLOAD + 1));
+    CHECK(!env.router.send_ctrl(&byte, multipath::MAX_CTRL_PAYLOAD + 1));
     CHECK(env.link(0).sent.empty());
     CHECK(env.link(1).sent.empty());
-    CHECK(!env.ctrl.send_ctrl(&byte, 65535));
+    CHECK(!env.router.send_ctrl(&byte, 65535));
     CHECK(env.link(0).sent.empty());
     CHECK(env.link(1).sent.empty());
 
     // The first valid send must still use sequence 0.
     const std::string first = "first-after-invalid";
-    CHECK(env.ctrl.send_ctrl(
+    CHECK(env.router.send_ctrl(
         reinterpret_cast<const uint8_t*>(first.data()), first.size()));
     CHECK(env.link(0).sent.size() == 1);
     CHECK(env.link(1).sent.size() == 1);
@@ -2669,9 +2662,9 @@ void test_ctrl_send_parameter_validation() {
     }
 
     // Invalid call between valid calls must not consume a sequence number.
-    CHECK(!env.ctrl.send_ctrl(&byte, multipath::MAX_CTRL_PAYLOAD + 1));
+    CHECK(!env.router.send_ctrl(&byte, multipath::MAX_CTRL_PAYLOAD + 1));
     const std::string second = "second-after-invalid";
-    CHECK(env.ctrl.send_ctrl(
+    CHECK(env.router.send_ctrl(
         reinterpret_cast<const uint8_t*>(second.data()), second.size()));
     CHECK(env.link(0).sent.size() == 2);
     if (env.link(0).sent.size() == 2) {
@@ -2681,7 +2674,7 @@ void test_ctrl_send_parameter_validation() {
     // Maximum legal CTRL payload encodes, sends and decodes exactly.
     const std::string max_payload(
         static_cast<std::size_t>(multipath::MAX_CTRL_PAYLOAD), '\x5A');
-    CHECK(env.ctrl.send_ctrl(
+    CHECK(env.router.send_ctrl(
         reinterpret_cast<const uint8_t*>(max_payload.data()), max_payload.size()));
     CHECK(env.link(0).sent.size() == 3);
     CHECK(env.link(1).sent.size() == 3);
@@ -2704,15 +2697,15 @@ void test_ctrl_send_zero_length_payload_rejected() {
     env.clear_sent();
 
     // len == 0 is invalid: rejected before sending and before ctrl_seq_ advance.
-    CHECK(!env.ctrl.send_ctrl(nullptr, 0));
+    CHECK(!env.router.send_ctrl(nullptr, 0));
     const uint8_t dummy = 0;
-    CHECK(!env.ctrl.send_ctrl(&dummy, 0));
+    CHECK(!env.router.send_ctrl(&dummy, 0));
     CHECK(env.link(0).sent.empty());
     CHECK(env.link(1).sent.empty());
 
     // First valid send still uses type_seq 0.
     const std::string payload = "after-zero-length";
-    CHECK(env.ctrl.send_ctrl(
+    CHECK(env.router.send_ctrl(
         reinterpret_cast<const uint8_t*>(payload.data()), payload.size()));
     CHECK(env.link(0).sent.size() == 1);
     CHECK(env.link(1).sent.size() == 1);
@@ -2729,14 +2722,11 @@ void test_ctrl_send_zero_length_payload_rejected() {
 
 void test_ctrl_send_end_to_end_dedup() {
     std::vector<std::string> delivered;
-    const HandleCtrlData on_deliver =
-        [&delivered](const uint8_t* payload, std::size_t len) {
-            if (len == 0) {
-                delivered.emplace_back();
-            } else {
-                delivered.emplace_back(
-                    reinterpret_cast<const char*>(payload), len);
-            }
+    const TrafficRouter::DataRxFn on_deliver =
+        [&delivered](const PacketView& packet) {
+            delivered.emplace_back(
+                reinterpret_cast<const char*>(packet.payload),
+                packet.common_header.payload_length);
         };
 
     SendCtrlEnv node_a(0xAAAAu);
@@ -2753,7 +2743,7 @@ void test_ctrl_send_end_to_end_dedup() {
     node_b.clear_sent();
 
     const std::string payload = "e2e-control-payload";
-    CHECK(node_a.ctrl.send_ctrl(
+    CHECK(node_a.router.send_ctrl(
         reinterpret_cast<const uint8_t*>(payload.data()), payload.size()));
     CHECK(node_a.link(0).sent.size() == 1);
     CHECK(node_a.link(1).sent.size() == 1);
@@ -2766,8 +2756,8 @@ void test_ctrl_send_end_to_end_dedup() {
         CHECK(ok0);
         CHECK(ok1);
         if (ok0 && ok1) {
-            node_b.ctrl.on_recv_ctrl(0, v0);
-            node_b.ctrl.on_recv_ctrl(1, v1);
+            node_b.router.route_rx(v0);
+            node_b.router.route_rx(v1);
             CHECK(delivered.size() == 1);
             if (!delivered.empty()) CHECK(delivered[0] == payload);
         }
@@ -2779,17 +2769,18 @@ void test_ctrl_send_end_to_end_dedup() {
 struct RouterEnv {
     LinkManager lm;
     std::array<FakeTransport*, multipath::MAX_LINKS> links{};
-    ControlEngine ctrl;
     FEC fec;
     TrafficRouter router;
 
-    explicit RouterEnv(HandleCtrlData on_deliver = nullptr, uint8_t fec_group = 4,
+    explicit RouterEnv(TrafficRouter::DataRxFn on_deliver = nullptr,
+                       uint8_t fec_group = 4,
                        ProbeConfig cfg = probe_cfg_ms(1, 10000))
         : lm(kCtrlTestLocalSession, cfg),
           links{},
-          ctrl(lm, true, std::move(on_deliver), false),
           fec(fec_group),
-          router(lm, ctrl) {}
+          router(lm) {
+        if (on_deliver) router.set_data_rx_handler(std::move(on_deliver));
+    }
 
     RouterEnv(const RouterEnv&) = delete;
     RouterEnv& operator=(const RouterEnv&) = delete;
@@ -2845,28 +2836,23 @@ void make_encoded_ctrl(uint8_t* buf, std::size_t cap, uint8_t link_id,
 }
 
 void test_traffic_router_ctrl_rx_dispatch() {
-    struct DataRxCtx {
-        uint32_t video = 0;
-        uint32_t fec = 0;
-        PacketType last_type = PacketType::PROBE;
-        uint8_t last_link = 0xFF;
-        uint16_t last_payload_len = 0;
-    } rx;
-
     std::vector<std::string> delivered;
-    RouterEnv env([&delivered](const uint8_t* payload, std::size_t len) {
-        delivered.emplace_back(reinterpret_cast<const char*>(payload), len);
+    uint32_t video_count = 0;
+    uint32_t fec_count = 0;
+    PacketType last_type = PacketType::PROBE;
+    uint8_t last_link = 0xFF;
+    uint16_t last_payload_len = 0;
+
+    RouterEnv env([&](const PacketView& p) {
+        if (p.common_header.type == PacketType::VIDEO) ++video_count;
+        if (p.common_header.type == PacketType::FEC) ++fec_count;
+        last_type = p.common_header.type;
+        last_link = p.common_header.link_id;
+        last_payload_len = p.common_header.payload_length;
+        delivered.emplace_back(
+            p.payload == nullptr ? "" : reinterpret_cast<const char*>(p.payload),
+            p.common_header.payload_length);
     });
-    env.router.set_data_rx_handler(
-        [](void* ctx, const PacketView& p) noexcept {
-            auto* c = static_cast<DataRxCtx*>(ctx);
-            if (p.common_header.type == PacketType::VIDEO) ++c->video;
-            if (p.common_header.type == PacketType::FEC) ++c->fec;
-            c->last_type = p.common_header.type;
-            c->last_link = p.common_header.link_id;
-            c->last_payload_len = p.common_header.payload_length;
-        },
-        &rx);
     env.add_link(0);
     env.confirm_link(0, 100u);
 
@@ -2879,7 +2865,10 @@ void test_traffic_router_ctrl_rx_dispatch() {
     CHECK(env.lm.recv_packet(0, view));
     CHECK(delivered.size() == 1);
     if (!delivered.empty()) CHECK(delivered[0] == payload);
-    CHECK(rx.video == 0 && rx.fec == 0);
+    CHECK(video_count == 0 && fec_count == 0);
+    CHECK(last_type == PacketType::CTRL);
+    CHECK(last_link == 0);
+    CHECK(last_payload_len == payload.size());
 
     const uint8_t data[] = {0x5A};
     PacketView video{};
@@ -2888,11 +2877,12 @@ void test_traffic_router_ctrl_rx_dispatch() {
     video.common_header.payload_length = 1;
     video.payload = data;
     CHECK(env.router.route_rx(video));
-    CHECK(delivered.size() == 1);
-    CHECK(rx.video == 1 && rx.fec == 0);
-    CHECK(rx.last_type == PacketType::VIDEO);
-    CHECK(rx.last_link == 0);
-    CHECK(rx.last_payload_len == 1);
+    CHECK(delivered.size() == 2);
+    if (delivered.size() >= 2) CHECK(delivered[1] == std::string(1, '\x5A'));
+    CHECK(video_count == 1 && fec_count == 0);
+    CHECK(last_type == PacketType::VIDEO);
+    CHECK(last_link == 0);
+    CHECK(last_payload_len == 1);
 
     PacketView fec{};
     fec.common_header.type = PacketType::FEC;
@@ -2900,11 +2890,11 @@ void test_traffic_router_ctrl_rx_dispatch() {
     fec.common_header.payload_length = 1;
     fec.payload = data;
     CHECK(env.router.route_rx(fec));
-    CHECK(delivered.size() == 1);
-    CHECK(rx.video == 1 && rx.fec == 1);
-    CHECK(rx.last_type == PacketType::FEC);
-    CHECK(rx.last_link == 0);
-    CHECK(rx.last_payload_len == 1);
+    CHECK(delivered.size() == 3);
+    CHECK(video_count == 1 && fec_count == 1);
+    CHECK(last_type == PacketType::FEC);
+    CHECK(last_link == 0);
+    CHECK(last_payload_len == 1);
 
     PacketView probe{};
     probe.common_header.type = PacketType::PROBE;
@@ -2913,13 +2903,14 @@ void test_traffic_router_ctrl_rx_dispatch() {
     PacketView unknown{};
     unknown.common_header.type = static_cast<PacketType>(0xFF);
     CHECK(!env.router.route_rx(unknown));
-    CHECK(delivered.size() == 1);
-    CHECK(rx.video == 1 && rx.fec == 1);
+    CHECK(delivered.size() == 3);
+    CHECK(video_count == 1 && fec_count == 1);
 
     // Clearing the handler makes VIDEO/FEC safe no-ops.
-    env.router.set_data_rx_handler(nullptr, nullptr);
+    env.router.set_data_rx_handler(nullptr);
     CHECK(env.router.route_rx(video));
-    CHECK(rx.video == 1 && rx.fec == 1);
+    CHECK(delivered.size() == 3);
+    CHECK(video_count == 1 && fec_count == 1);
 }
 
 void test_traffic_router_fec_avoids_last_video_link() {
@@ -3389,7 +3380,7 @@ int main() {
     run("half-range forward/backward boundary", test_dedup_half_range_boundary);
     run("reference model randomized comparison", test_dedup_reference_model);
 
-    section("10. ControlEngine on_recv_ctrl (P3)");
+    section("10. TrafficRouter CTRL RX (P3)");
     run("normal delivery and duplicates", test_ctrl_normal_delivery_and_duplicates);
     run("out-of-order and old packet edges", test_ctrl_out_of_order_and_old_packet_edges);
     run("sequence wrap-around", test_ctrl_sequence_wrap);
@@ -3399,9 +3390,9 @@ int main() {
     run("peer restart resets dedup", test_ctrl_peer_restart_resets_dedup);
     run("stale session keeps window", test_ctrl_stale_session_does_not_touch_window);
     run("duplicate across links", test_ctrl_duplicate_across_links_same_session);
-    run("LinkManager handler routes to engine", test_ctrl_lm_handler_routes_to_engine);
+    run("LinkManager handler routes to router", test_ctrl_lm_handler_routes_to_engine);
 
-    section("11. ControlEngine send_ctrl (P3)");
+    section("11. TrafficRouter control TX (P3)");
     run("dual-link Active + Active", test_ctrl_send_dual_active);
     run("Active + Degraded redundancy", test_ctrl_send_active_and_degraded);
     run("sequence increments once per send", test_ctrl_send_sequence_monotonic);
