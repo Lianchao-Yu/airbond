@@ -37,4 +37,37 @@ namespace multipath
         }
         return select_non_down_links(snapshot);
     }
+
+    SelectedLinks select_links(const LinkManager &lm, uint8_t required_cap) noexcept
+    {
+        SelectedLinks out{};
+        for (uint8_t id = 0; id < MAX_LINKS; ++id)
+        {
+            LinkStatus status{};
+            if (!lm.get_link_status(id, status)) continue;
+            // Keep only operational links with at least one required capability.
+            if (status.state == LinkState::Down || (status.caps & required_cap) == 0)
+                continue;
+            out.links[out.count++] = id;
+        }
+        return out;
+    }
+
+    LinkPools select_links_by_state(const LinkManager &lm, uint8_t required_cap) noexcept
+    {
+        LinkPools pools{};
+        for (uint8_t id = 0; id < MAX_LINKS; ++id)
+        {
+            LinkStatus status{};
+            if (!lm.get_link_status(id, status)) continue;
+            // Filter out Down/incapable links, then bucket by health state.
+            if (status.state == LinkState::Down || (status.caps & required_cap) == 0)
+                continue;
+            if (status.state == LinkState::Active)
+                pools.active.links[pools.active.count++] = id;
+            else if (status.state == LinkState::Degraded)
+                pools.degraded.links[pools.degraded.count++] = id;
+        }
+        return pools;
+    }
 }

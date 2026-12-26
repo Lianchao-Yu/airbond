@@ -50,8 +50,10 @@ using multipath::HandleCtrlData;
 using multipath::CommonHeader;
 using multipath::FecHeader;
 using multipath::LinkManager;
+using multipath::LinkPools;
 using multipath::LinkState;
 using multipath::LinkStatus;
+using multipath::SelectedLinks;
 using multipath::PacketType;
 using multipath::PacketView;
 using multipath::PacketSend;
@@ -2781,8 +2783,9 @@ struct RouterEnv {
     FEC fec;
     TrafficRouter router;
 
-    explicit RouterEnv(HandleCtrlData on_deliver = nullptr, uint8_t fec_group = 4)
-        : lm(kCtrlTestLocalSession, probe_cfg_ms(1, 10000)),
+    explicit RouterEnv(HandleCtrlData on_deliver = nullptr, uint8_t fec_group = 4,
+                       ProbeConfig cfg = probe_cfg_ms(1, 10000))
+        : lm(kCtrlTestLocalSession, cfg),
           links{},
           ctrl(lm, true, std::move(on_deliver), false),
           fec(fec_group),
@@ -2791,12 +2794,12 @@ struct RouterEnv {
     RouterEnv(const RouterEnv&) = delete;
     RouterEnv& operator=(const RouterEnv&) = delete;
 
-    void add_link(uint8_t link_id) {
+    void add_link(uint8_t link_id, uint8_t caps = multipath::kCapAll) {
         CHECK(link_id < links.size());
         CHECK(links[link_id] == nullptr);
         auto transport = std::make_unique<FakeTransport>();
         links[link_id] = transport.get();
-        CHECK(lm.add_link(link_id, std::move(transport)));
+        CHECK(lm.add_link(link_id, std::move(transport), caps));
     }
 
     FakeTransport& link(uint8_t link_id) {
@@ -2804,14 +2807,18 @@ struct RouterEnv {
         return *links[link_id];
     }
 
-    void confirm_link(uint8_t link_id, uint32_t peer_session_id) {
+    void confirm_link(uint8_t link_id, uint32_t peer_session_id,
+                      bool degraded = false) {
         sleep_tick(1);
         lm.on_timer();
+        if (degraded) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
         send_probe_ack(lm, last_probe_seq(link(link_id)), link_id,
                        peer_session_id, lm.session_id());
         LinkState state = LinkState::Down;
         CHECK(lm.get_link_state(link_id, state));
-        CHECK(state == LinkState::Active);
+        CHECK(state == (degraded ? LinkState::Degraded : LinkState::Active));
     }
 
     void clear_sent() {
@@ -3084,6 +3091,237 @@ void test_traffic_router_reset_state() {
     }
 }
 
+void test_link_selection_cap_filters_and_layers() {
+    RouterEnv env(nullptr, 4, degraded_probe_cfg());
+    env.add_link(0, multipath::kCapCtrl);
+    env.add_link(1, multipath::kCapVideo);
+    env.add_link(2, static_cast<uint8_t>(multipath::kCapCtrl |
+                                        multipath::kCapVideo |
+                                        multipath::kCapFec));
+    env.add_link(3, static_cast<uint8_t>(multipath::kCapCtrl |
+                                        multipath::kCapFec));
+    env.confirm_link(0, 100u);
+    env.confirm_link(2, 100u, true);
+    env.confirm_link(3, 100u);
+
+    const SelectedLinks ctrl = select_links(env.lm, multipath::kCapCtrl);
+    CHECK(ctrl.count == 3);
+    CHECK(ctrl.links[0] == 0 && ctrl.links[1] == 2 && ctrl.links[2] == 3);
+
+    const SelectedLinks video = select_links(env.lm, multipath::kCapVideo);
+    CHECK(video.count == 1 && video.links[0] == 2);
+
+    const SelectedLinks fec = select_links(env.lm, multipath::kCapFec);
+    CHECK(fec.count == 2 && fec.links[0] == 2 && fec.links[1] == 3);
+
+    const SelectedLinks all = select_links(env.lm, multipath::kCapAll);
+    CHECK(all.count == 3);
+    CHECK(select_links(env.lm, multipath::kCapNone).count == 0);
+
+    const SelectedLinks legacy = select_non_down_links(env.lm);
+    CHECK(legacy.count == 3);
+    CHECK(legacy.links[0] == 0 && legacy.links[1] == 2 && legacy.links[2] == 3);
+
+    const LinkPools ctrl_pools = select_links_by_state(env.lm, multipath::kCapCtrl);
+    CHECK(ctrl_pools.active.count == 2);
+    CHECK(ctrl_pools.active.links[0] == 0 && ctrl_pools.active.links[1] == 3);
+    CHECK(ctrl_pools.degraded.count == 1 && ctrl_pools.degraded.links[0] == 2);
+
+    const LinkPools video_pools = select_links_by_state(env.lm, multipath::kCapVideo);
+    CHECK(video_pools.active.count == 0);
+    CHECK(video_pools.degraded.count == 1 && video_pools.degraded.links[0] == 2);
+
+    const LinkPools fec_pools = select_links_by_state(env.lm, multipath::kCapFec);
+    CHECK(fec_pools.active.count == 1 && fec_pools.active.links[0] == 3);
+    CHECK(fec_pools.degraded.count == 1 && fec_pools.degraded.links[0] == 2);
+}
+
+void test_traffic_router_ctrl_video_cap_filter_priority() {
+    RouterEnv env(nullptr, 4, degraded_probe_cfg());
+    env.add_link(0, multipath::kCapCtrl);
+    env.add_link(1, multipath::kCapVideo);
+    env.add_link(2, multipath::kCapVideo);
+    env.confirm_link(0, 100u);
+    env.confirm_link(1, 100u);
+    env.confirm_link(2, 100u, true);
+    env.clear_sent();
+
+    const std::string ctrl_payload = "cap-ctrl";
+    uint8_t ctrl_buf[multipath::MAX_UDP_PAYLOAD] = {};
+    std::size_t ctrl_len = 0;
+    make_encoded_ctrl(ctrl_buf, sizeof(ctrl_buf), 0, 100u, 1,
+                      ctrl_payload, ctrl_len);
+    CHECK(env.router.route_ctrl_tx(ctrl_buf,
+                                   static_cast<uint16_t>(ctrl_len)));
+    CHECK(env.link(0).sent.size() == 1);
+    CHECK(env.link(1).sent.empty());
+    CHECK(env.link(2).sent.empty());
+
+    env.clear_sent();
+    const uint8_t video_payload[2] = {1, 2};
+    CHECK(env.router.route_video_tx(video_payload, sizeof(video_payload), 11u));
+    CHECK(env.router.route_video_tx(video_payload, sizeof(video_payload), 12u));
+    CHECK(env.link(0).sent.empty());
+    CHECK(env.link(1).sent.size() == 2);
+    CHECK(env.link(2).sent.empty());
+    if (env.link(1).sent.size() == 2) {
+        for (std::size_t i = 0; i < 2; ++i) {
+            PacketView v{};
+            CHECK(multipath::packet_decode(env.link(1).sent[i].data(),
+                                           env.link(1).sent[i].size(), v));
+            CHECK(v.common_header.type == PacketType::VIDEO);
+            CHECK(v.common_header.link_id == 1);
+            CHECK(v.common_header.type_seq == 11u + static_cast<uint32_t>(i));
+        }
+    }
+}
+
+void test_traffic_router_video_degraded_fallback() {
+    RouterEnv env(nullptr, 4, degraded_probe_cfg());
+    env.add_link(0, multipath::kCapCtrl);
+    env.add_link(1, multipath::kCapVideo);
+    env.add_link(2, multipath::kCapVideo);
+    env.confirm_link(0, 100u);
+    env.confirm_link(1, 100u, true);
+    env.confirm_link(2, 100u, true);
+    env.clear_sent();
+
+    const uint8_t payload[2] = {3, 4};
+    CHECK(env.router.route_video_tx(payload, sizeof(payload), 21u));
+    CHECK(env.router.route_video_tx(payload, sizeof(payload), 22u));
+    CHECK(env.link(0).sent.empty());
+    CHECK(env.link(1).sent.size() == 1);
+    CHECK(env.link(2).sent.size() == 1);
+    if (env.link(1).sent.size() == 1) {
+        PacketView v{};
+        CHECK(multipath::packet_decode(env.link(1).sent[0].data(),
+                                       env.link(1).sent[0].size(), v));
+        CHECK(v.common_header.type == PacketType::VIDEO);
+        CHECK(v.common_header.link_id == 1);
+        CHECK(v.common_header.type_seq == 21u);
+    }
+    if (env.link(2).sent.size() == 1) {
+        PacketView v{};
+        CHECK(multipath::packet_decode(env.link(2).sent[0].data(),
+                                       env.link(2).sent[0].size(), v));
+        CHECK(v.common_header.type == PacketType::VIDEO);
+        CHECK(v.common_header.link_id == 2);
+        CHECK(v.common_header.type_seq == 22u);
+    }
+}
+
+void test_traffic_router_fec_caps_priority_and_validation() {
+    FEC::FEC_Pkt valid{};
+    valid.group_id = 1;
+    valid.base_seq = 0;
+    valid.packet_count = 4;
+    valid.parity_len = 4;
+    valid.xor_len = 0;
+
+    // Boundary validation and FEC capability hard filter.
+    {
+        RouterEnv env;
+        env.add_link(0, multipath::kCapFec);
+        env.add_link(1, multipath::kCapCtrl);
+        env.confirm_link(0, 100u);
+        env.confirm_link(1, 100u);
+        env.clear_sent();
+
+        FEC::FEC_Pkt bad_count = valid;
+        bad_count.packet_count = 0;
+        CHECK(!env.router.route_fec_tx(bad_count));
+
+        FEC::FEC_Pkt bad_parity = valid;
+        bad_parity.parity_len =
+            static_cast<uint16_t>(multipath::MAX_VIDEO_PAYLOAD + 1);
+        CHECK(!env.router.route_fec_tx(bad_parity));
+        CHECK(env.link(0).sent.empty());
+        CHECK(env.link(1).sent.empty());
+
+        CHECK(env.router.route_fec_tx(valid));
+        CHECK(env.link(0).sent.size() == 1);
+        CHECK(env.link(1).sent.empty());
+        if (env.link(0).sent.size() == 1) {
+            PacketView v{};
+            CHECK(multipath::packet_decode(env.link(0).sent[0].data(),
+                                           env.link(0).sent[0].size(), v));
+            CHECK(v.common_header.type == PacketType::FEC);
+            CHECK(v.common_header.link_id == 0);
+        }
+    }
+
+    // Non-last Active link is preferred for FEC.
+    {
+        RouterEnv env;
+        env.add_link(0, static_cast<uint8_t>(multipath::kCapVideo |
+                                             multipath::kCapFec));
+        env.add_link(1, static_cast<uint8_t>(multipath::kCapVideo |
+                                             multipath::kCapFec));
+        env.confirm_link(0, 100u);
+        env.confirm_link(1, 100u);
+        env.clear_sent();
+
+        const uint8_t payload[2] = {5, 6};
+        CHECK(env.router.route_video_tx(payload, sizeof(payload), 31u));
+        CHECK(env.router.route_video_tx(payload, sizeof(payload), 32u));
+        CHECK(env.link(1).sent.size() == 1);
+        env.clear_sent();
+
+        CHECK(env.router.route_fec_tx(valid));
+        CHECK(env.link(0).sent.size() == 1);
+        CHECK(env.link(1).sent.empty());
+    }
+
+    // No other Active link: fall back to non-last Degraded link.
+    {
+        RouterEnv env(nullptr, 4, degraded_probe_cfg());
+        env.add_link(0, static_cast<uint8_t>(multipath::kCapVideo |
+                                             multipath::kCapFec));
+        env.add_link(1, multipath::kCapFec);
+        env.confirm_link(0, 100u);
+        env.confirm_link(1, 100u, true);
+        env.clear_sent();
+
+        const uint8_t payload[2] = {7, 8};
+        CHECK(env.router.route_video_tx(payload, sizeof(payload), 41u));
+        env.clear_sent();
+
+        CHECK(env.router.route_fec_tx(valid));
+        CHECK(env.link(0).sent.empty());
+        CHECK(env.link(1).sent.size() == 1);
+        if (env.link(1).sent.size() == 1) {
+            PacketView v{};
+            CHECK(multipath::packet_decode(env.link(1).sent[0].data(),
+                                           env.link(1).sent[0].size(), v));
+            CHECK(v.common_header.type == PacketType::FEC);
+            CHECK(v.common_header.link_id == 1);
+        }
+    }
+
+    // Only last_video_link_ remains: FEC falls back to that same link.
+    {
+        RouterEnv env;
+        env.add_link(0, static_cast<uint8_t>(multipath::kCapVideo |
+                                             multipath::kCapFec));
+        env.confirm_link(0, 100u);
+        env.clear_sent();
+
+        const uint8_t payload[2] = {9, 10};
+        CHECK(env.router.route_video_tx(payload, sizeof(payload), 51u));
+        env.clear_sent();
+
+        CHECK(env.router.route_fec_tx(valid));
+        CHECK(env.link(0).sent.size() == 1);
+        if (env.link(0).sent.size() == 1) {
+            PacketView v{};
+            CHECK(multipath::packet_decode(env.link(0).sent[0].data(),
+                                           env.link(0).sent[0].size(), v));
+            CHECK(v.common_header.type == PacketType::FEC);
+            CHECK(v.common_header.link_id == 0);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3174,9 +3412,13 @@ int main() {
     run("end-to-end A dual-send -> B dedup", test_ctrl_send_end_to_end_dedup);
 
     section("12. TrafficRouter integration (P4)");
+    run("link selection cap filter and state layers", test_link_selection_cap_filters_and_layers);
     run("CTRL RX dispatch and DATA RX passthrough", test_traffic_router_ctrl_rx_dispatch);
+    run("ctrl/video cap filter and Active priority", test_traffic_router_ctrl_video_cap_filter_priority);
     run("video seq round-robin and FEC avoids last link", test_traffic_router_fec_avoids_last_video_link);
+    run("video degraded fallback", test_traffic_router_video_degraded_fallback);
     run("single-link FEC fallback", test_traffic_router_single_link_fec_fallback);
+    run("fec caps priority and boundary validation", test_traffic_router_fec_caps_priority_and_validation);
     run("empty link guard", test_traffic_router_empty_links);
     run("reset clears routing state", test_traffic_router_reset_state);
 

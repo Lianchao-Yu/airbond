@@ -29,7 +29,7 @@ namespace multipath
         // -------------------------------------------------------------------------
 
         /**
-         * @brief Send a control packet to all non-Down links.
+         * @brief Send a control packet to every non-Down link with kCapCtrl.
          * @return true if at least one link sent successfully.
          */
         bool route_ctrl_tx(const uint8_t *encoded_pkt,
@@ -37,6 +37,8 @@ namespace multipath
 
         /**
          * @brief Send one video payload with the caller-provided sequence.
+         * Requires kCapVideo. Prefers Active links; falls back to Degraded
+         * only when no Active video link exists.
          * @return true if the video packet was sent.
          */
         bool route_video_tx(const uint8_t *payload,
@@ -45,6 +47,8 @@ namespace multipath
 
         /**
          * @brief Send an upper-layer-generated FEC parity packet.
+         * Requires kCapFec. Prefers a non-last Active link, then a non-last
+         * Degraded link, and only then reuses last_video_link_ as fallback.
          * @return true if the FEC packet was sent.
          */
         bool route_fec_tx(const FEC::FEC_Pkt &fec_pkt) noexcept;
@@ -65,10 +69,10 @@ namespace multipath
         void reset() noexcept;
 
     private:
-        /// Pick one non-Down link from the current link state; avoid last_video_link_ when is_fec is true.
+        /// Round-robin pick from a pool; when is_fec is true, skip last_video_link_ if possible.
         uint8_t pick_link(const SelectedLinks &links, bool is_fec) noexcept;
 
-        /// Encode the FEC parity packet and send it through lm_.send_packet().
+        /// Validate, encode, and send a FEC packet through lm_.send_packet().
         bool send_fec_pkt(const FEC::FEC_Pkt &fec_pkt,
                           const SelectedLinks &links) noexcept;
 

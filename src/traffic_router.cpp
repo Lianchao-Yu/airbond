@@ -28,7 +28,9 @@ namespace multipath
         packet.data = view.payload;
         packet.data_size = view.common_header.payload_length;
 
-        const SelectedLinks links = select_non_down_links(lm_);
+        // Control packets fan out to every non-Down link with kCapCtrl.
+        const SelectedLinks links =
+            select_links(lm_, static_cast<uint8_t>(kCapCtrl));
         bool sent_any = false;
         for (uint8_t i = 0; i < links.count; ++i)
         {
@@ -46,7 +48,11 @@ namespace multipath
         if (payload == nullptr || len == 0 || len > MAX_VIDEO_PAYLOAD)
             return false;
 
-        const SelectedLinks links = select_non_down_links(lm_);
+        // Prefer Active video links; use Degraded only when no Active link exists.
+        const LinkPools pools =
+            select_links_by_state(lm_, static_cast<uint8_t>(kCapVideo));
+        const SelectedLinks &links =
+            pools.active.count > 0 ? pools.active : pools.degraded;
         if (links.count == 0)
             return false;
 
@@ -68,10 +74,39 @@ namespace multipath
 
     bool TrafficRouter::route_fec_tx(const FEC::FEC_Pkt &fec_pkt) noexcept
     {
-        const SelectedLinks links = select_non_down_links(lm_);
-        if (links.count == 0)
+        // Reject incomplete FEC metadata before touching any link.
+        if (fec_pkt.packet_count == 0 || fec_pkt.parity_len > MAX_VIDEO_PAYLOAD)
             return false;
-        return send_fec_pkt(fec_pkt, links);
+
+        const LinkPools pools =
+            select_links_by_state(lm_, static_cast<uint8_t>(kCapFec));
+        if (pools.active.count == 0 && pools.degraded.count == 0)
+            return false;
+
+        // 1) Prefer a non-last Active link.
+        SelectedLinks active_other{};
+        for (uint8_t i = 0; i < pools.active.count; ++i)
+        {
+            if (pools.active.links[i] != last_video_link_)
+                active_other.links[active_other.count++] = pools.active.links[i];
+        }
+        if (active_other.count > 0)
+            return send_fec_pkt(fec_pkt, active_other);
+
+        // 2) Otherwise try a non-last Degraded link.
+        SelectedLinks degraded_other{};
+        for (uint8_t i = 0; i < pools.degraded.count; ++i)
+        {
+            if (pools.degraded.links[i] != last_video_link_)
+                degraded_other.links[degraded_other.count++] = pools.degraded.links[i];
+        }
+        if (degraded_other.count > 0)
+            return send_fec_pkt(fec_pkt, degraded_other);
+
+        // 3) Only last_video_link_ remains: allow it rather than dropping FEC.
+        const SelectedLinks &fallback =
+            pools.active.count > 0 ? pools.active : pools.degraded;
+        return send_fec_pkt(fec_pkt, fallback);
     }
 
     bool TrafficRouter::route_rx(const PacketView &packet) noexcept
@@ -79,10 +114,12 @@ namespace multipath
         switch (packet.common_header.type)
         {
         case PacketType::CTRL:
+            // CTRL stays on ControlEngine; return true even if it drops the packet.
             ctrl_.on_recv_ctrl(packet.common_header.link_id, packet);
             return true;
         case PacketType::VIDEO:
         case PacketType::FEC:
+            // VIDEO/FEC are optional upper-layer callbacks; missing handler is a safe no-op.
             if (data_rx_fn_ != nullptr)
                 data_rx_fn_(data_rx_ctx_, packet);
             return true;
@@ -103,6 +140,7 @@ namespace multipath
         if (links.count == 0)
             return 0xFF;
 
+        // Modulo the current pool size keeps the cursor safe when pool size changes.
         for (uint8_t i = 0; i < links.count; ++i)
         {
             const uint8_t idx = static_cast<uint8_t>((wrr_cursor_ + i) % links.count);
@@ -118,10 +156,15 @@ namespace multipath
     bool TrafficRouter::send_fec_pkt(const FEC::FEC_Pkt &fec_pkt,
                                      const SelectedLinks &links) noexcept
     {
+        // Defensive re-check for direct/internal callers.
+        if (fec_pkt.packet_count == 0 || fec_pkt.parity_len > MAX_VIDEO_PAYLOAD)
+            return false;
+
         const uint8_t link_id = pick_link(links, true);
         if (link_id == 0xFF)
             return false;
 
+        // Map FEC_Pkt metadata to the 7-byte wire FEC header.
         FecHeader fec_header{};
         fec_header.base_seq = fec_pkt.base_seq;
         fec_header.packet_count = fec_pkt.packet_count;
@@ -140,6 +183,7 @@ namespace multipath
 
     void TrafficRouter::reset() noexcept
     {
+        // Keep the handler registration; reset scheduling state only.
         wrr_cursor_ = 0;
         last_video_link_ = 0xFF;
     }
