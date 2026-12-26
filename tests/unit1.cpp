@@ -2356,6 +2356,19 @@ void test_ctrl_lm_handler_routes_to_engine() {
     if (env.delivered.size() == 2) CHECK(env.delivered[1] == payload);
 }
 
+void test_ctrl_rx_uses_local_link_id() {
+    CtrlEnv env;
+    env.set_peer(100);
+
+    const std::string payload = "local-link";
+    // Sender's header link_id is 1, but the packet arrives on local slot 0.
+    const PacketView view = make_ctrl_view(
+        100, 1, reinterpret_cast<const uint8_t*>(payload.data()),
+        static_cast<uint16_t>(payload.size()), PacketType::CTRL, 1);
+    CHECK(env.lm.recv_packet(0, view));
+    CHECK(env.delivered == std::vector<std::string>({"local-link"}));
+}
+
 // ================================================================ 11. TrafficRouter control TX (P3)
 
 ProbeConfig degraded_probe_cfg() {
@@ -3391,6 +3404,7 @@ int main() {
     run("stale session keeps window", test_ctrl_stale_session_does_not_touch_window);
     run("duplicate across links", test_ctrl_duplicate_across_links_same_session);
     run("LinkManager handler routes to router", test_ctrl_lm_handler_routes_to_engine);
+    run("CTRL RX uses local link id", test_ctrl_rx_uses_local_link_id);
 
     section("11. TrafficRouter control TX (P3)");
     run("dual-link Active + Active", test_ctrl_send_dual_active);

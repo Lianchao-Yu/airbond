@@ -73,6 +73,9 @@ namespace multipath
         void reset() noexcept;
 
     private:
+        /// Internal RX entry that knows the local receiving link slot.
+        bool handle_rx(uint8_t local_link_id, const PacketView &packet) noexcept;
+
         /// Fan a prepared CTRL packet out to all eligible kCapCtrl links.
         bool send_ctrl_packet(const PacketSend &packet) noexcept;
 

@@ -6,8 +6,8 @@ namespace multipath
     TrafficRouter::TrafficRouter(LinkManager &lm) noexcept
         : lm_(lm)
     {
-        lm_.set_packet_handler([this](uint8_t, const PacketView &packet)
-                               { route_rx(packet); });
+        lm_.set_packet_handler([this](uint8_t link_id, const PacketView &packet)
+                               { handle_rx(link_id, packet); });
     }
 
     TrafficRouter::~TrafficRouter() noexcept
@@ -138,6 +138,13 @@ namespace multipath
 
     bool TrafficRouter::route_rx(const PacketView &packet) noexcept
     {
+        // Direct callers have no local link context; use the header link ID.
+        return handle_rx(packet.common_header.link_id, packet);
+    }
+
+    bool TrafficRouter::handle_rx(uint8_t local_link_id,
+                                  const PacketView &packet) noexcept
+    {
         switch (packet.common_header.type)
         {
         case PacketType::CTRL:
@@ -154,14 +161,14 @@ namespace multipath
                 return true;
 
             // Sync peer session changes and restart CTRL dedup on a new session.
-            const uint32_t link_id = packet.common_header.link_id;
-            const uint32_t known_sid = lm_.peer_session_id(link_id);
+            // peer_session_id() is indexed by the local link slot, not the sender's header link_id.
+            const uint32_t known_sid = lm_.peer_session_id(local_link_id);
             if (known_sid != 0 && known_sid != peer_session_id_)
             {
                 peer_session_id_ = known_sid;
                 ctrl_dedup_.reset();
             }
-            if (packet_sid != peer_session_id_)
+            if (packet_sid != peer_session_id_) 
                 return true;
 
             if (ctrl_dedup_.accept(packet.common_header.type_seq))
