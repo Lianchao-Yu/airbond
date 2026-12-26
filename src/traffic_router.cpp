@@ -3,9 +3,8 @@
 namespace multipath
 {
     TrafficRouter::TrafficRouter(LinkManager &lm,
-                                 ControlEngine &ctrl,
-                                 FEC &fec) noexcept
-        : lm_(lm), ctrl_(ctrl), fec_(fec)
+                                 ControlEngine &ctrl) noexcept
+        : lm_(lm), ctrl_(ctrl)
     {
         lm_.set_packet_handler([this](uint8_t, const PacketView &packet)
                                { route_rx(packet); });
@@ -40,38 +39,39 @@ namespace multipath
         return sent_any;
     }
 
-    TrafficRouter::TxResult TrafficRouter::route_video_tx(const uint8_t *payload,
-                                                          uint16_t len,
-                                                          uint64_t now_ns) noexcept
+    bool TrafficRouter::route_video_tx(const uint8_t *payload,
+                                       uint16_t len,
+                                       uint32_t seq) noexcept
     {
         if (payload == nullptr || len == 0 || len > MAX_VIDEO_PAYLOAD)
-            return TxResult::kFailed;
+            return false;
 
         const SelectedLinks links = select_non_down_links(lm_);
         if (links.count == 0)
-            return TxResult::kFailed;
+            return false;
 
         const uint8_t link_id = pick_link(links, false);
         if (link_id == 0xFF)
-            return TxResult::kFailed;
+            return false;
 
-        const uint32_t seq = next_video_seq_;
         PacketSend packet{};
         packet.common_header = CommonHeader{PROTOCOL_VERSION, PacketType::VIDEO,
                                             seq, link_id, lm_.session_id(), len};
         packet.data = payload;
         packet.data_size = len;
         if (!lm_.send_packet(link_id, packet))
-            return TxResult::kFailed;
+            return false;
 
-        next_video_seq_ = seq + 1;
         last_video_link_ = link_id;
+        return true;
+    }
 
-        FEC::FEC_Pkt fec_pkt{};
-        if (fec_.add_packet(payload, len, now_ns, seq, fec_pkt))
-            return send_fec_pkt(fec_pkt, links) ? TxResult::kOk
-                                               : TxResult::kVideoOkFecFailed;
-        return TxResult::kOk;
+    bool TrafficRouter::route_fec_tx(const FEC::FEC_Pkt &fec_pkt) noexcept
+    {
+        const SelectedLinks links = select_non_down_links(lm_);
+        if (links.count == 0)
+            return false;
+        return send_fec_pkt(fec_pkt, links);
     }
 
     bool TrafficRouter::route_rx(const PacketView &packet) noexcept
@@ -83,10 +83,18 @@ namespace multipath
             return true;
         case PacketType::VIDEO:
         case PacketType::FEC:
+            if (data_rx_fn_ != nullptr)
+                data_rx_fn_(data_rx_ctx_, packet);
             return true;
         default:
             return false;
         }
+    }
+
+    void TrafficRouter::set_data_rx_handler(DataRxFn fn, void *ctx) noexcept
+    {
+        data_rx_fn_ = fn;
+        data_rx_ctx_ = ctx;
     }
 
     uint8_t TrafficRouter::pick_link(const SelectedLinks &links,
@@ -132,9 +140,7 @@ namespace multipath
 
     void TrafficRouter::reset() noexcept
     {
-        next_video_seq_ = 0;
         wrr_cursor_ = 0;
         last_video_link_ = 0xFF;
-        fec_.reset();
     }
 }
